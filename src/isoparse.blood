@@ -30,7 +30,7 @@ pub fn parse_isodate(text: str) -> std.time.Date fails { Error } {
 pub fn parse_isotime(text: str) -> (std.time.TimeOfDay, Zone) fails { Error } {
     let time = read_iso_time(ascii_bytes(text)?)?
     // The day does not matter, but building one checks the time.
-    let fields = with_time(Fields { year: 1, month: 1, day: 1, hour: 0, minute: 0, second: 0, microsecond: 0 }, time)
+    let fields = with_time(Fields { year: 1, month: 1, day: 1 }, time)
     (build_datetime(fields)?.time, time.zone.clone())
 }
 
@@ -99,9 +99,7 @@ priv fn read_iso_date(bytes: [u8]) -> IsoDate fails { Error } {
 /// `YYYY`, `YYYY-MM`, `YYYY-MM-DD` or `YYYYMMDD`. `YYYYMM` is no such form: it looks like `YYMMDD`.
 priv fn read_month_date(bytes: [u8]) -> Option<IsoDate> {
     try {
-        let fields = Fields {
-            year: iso_digits(bytes, 0, 4)?, month: 1, day: 1, hour: 0, minute: 0, second: 0, microsecond: 0,
-        }
+        let fields = Fields { year: iso_digits(bytes, 0, 4)?, month: 1, day: 1 }
         if bytes.len() == 4 { return .Some(IsoDate { fields, found: Found { year: true }, end: 4 }) }
         let has_dash = bytes[4] == '-'
         let at: u64 = if has_dash { 5 } else { 4 }
@@ -138,16 +136,14 @@ priv fn read_week_date(bytes: [u8], year: i64, start: u64, has_dash: bool) -> Is
     }
     if !within(week, 1, 53) || !within(day, 1, 7) { fail Error.ImpossibleDate }
     // Week 1 is the week with 4 January in it.
-    let january_4 = build_datetime(Fields {
-        year, month: 1, day: 4, hour: 0, minute: 0, second: 0, microsecond: 0,
-    })?
+    let january_4 = build_datetime(Fields { year, month: 1, day: 4 })?
     let to_monday = weekday_number(std.time.weekday(january_4.date))
     iso_day(year, 1, 4, (week - 1) * 7 + (day - 1) - to_monday, at)?
 }
 
 /// The day `offset` days after a date.
 priv fn iso_day(year: i64, month: i64, day: i64, offset: i64, end: u64) -> IsoDate fails { Error } {
-    let first = build_datetime(Fields { year, month, day, hour: 0, minute: 0, second: 0, microsecond: 0 })?
+    let first = build_datetime(Fields { year, month, day })?
     IsoDate { fields: fields_of(move_days(first, offset)?), found: WHOLE_DATE, end }
 }
 

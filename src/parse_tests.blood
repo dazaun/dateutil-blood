@@ -83,8 +83,16 @@ test "reads complete dates in many orders" {
     for case in cases { expect_reads(case.0, case.1, Options {}) }
 }
 
+test "reads month names with every separator" {
+    for s in [" ", "-", ".", "/"] {
+        for text in ["2003${s}Sep${s}25", "Sep${s}25${s}2003", "25${s}Sep${s}2003"] {
+            expect_reads(text, "2003-09-25T00:00:00", Options {})
+        }
+    }
+}
+
 test "reads dates with times" {
-    let cases: [(str, str); 17] = [
+    let cases: [(str, str); 20] = [
         ("Thu Sep 25 10:36:28 2003", "2003-09-25T10:36:28"),
         ("Thu Sep 25 2003", "2003-09-25T00:00:00"),
         ("2003-09-25T10:49:41", "2003-09-25T10:49:41"),
@@ -102,6 +110,9 @@ test "reads dates with times" {
         ("0031-01-01T00:00:00", "0031-01-01T00:00:00"),
         ("20080227T21:26:01.123456789", "2008-02-27T21:26:01.123456"),
         ("2016-12-21 04.2h", "2016-12-21T04:12:00"),
+        ("2014-05-01 08:00:00", "2014-05-01T08:00:00"),
+        ("5:50 A.M. on June 13, 1990", "1990-06-13T05:50:00"),
+        ("0:00 PM, PST", "2003-09-25T12:00:00"),
     ]
     for case in cases { expect_reads(case.0, case.1, Options {}) }
 }
@@ -187,6 +198,36 @@ test "dayfirst and yearfirst decide ambiguous dates" {
     expect_reads("2015 09 25", "2015-09-25T00:00:00", Options { yearfirst: true, dayfirst: true })
 }
 
+test "the largest day and the smallest year" {
+    let cases: [(str, str, bool, bool); 14] = [ // dayfirst, yearfirst
+        ("99-01-12", "1999-12-01T00:00:00", true, false),
+        ("99-01-13", "1999-01-13T00:00:00", true, false),
+        ("05-Jan-09", "2005-01-09T00:00:00", false, true),
+        ("05-Jan-32", "2032-01-05T00:00:00", false, true),
+        ("100 Jan 5", "0100-01-05T00:00:00", false, false),
+        ("Jan 5 100.5", "0100-01-05T00:00:00", false, false),
+        ("031-1-5", "0031-01-05T00:00:00", false, false),
+        ("23am", "2003-09-25T23:00:00", false, false),
+        // 36 is only a minute when it is the last number, as in "10 h 36".
+        ("10 h 36 5 Jan", "2036-01-05T10:00:00", false, false),
+        ("Mon 5 Jan 2004", "2004-01-05T00:00:00", false, false),
+        // The day decides, also against the weekday.
+        ("Mon 2004-01-06", "2004-01-06T00:00:00", false, false),
+        ("Mon Jan 2004", "2004-01-26T00:00:00", false, false),
+        ("Sept 5", "2003-09-05T00:00:00", false, false),
+        ("28.5Mon Feb", "2003-02-28T00:00:00", false, false),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options { dayfirst: case.2, yearfirst: case.3 }) }
+    expect_fails("24am", Error.NotReadable, Options {})
+    // Above 100 a number is a year, and a text has only one.
+    expect_fails("2003 100", Error.ImpossibleDate, Options {})
+    expect_fails("2003 100.5", Error.NotReadable, Options {})
+    // Without a year, 29 February may exist, but not in the default year 2003.
+    expect_fails("Feb 29Mon", Error.ImpossibleDate, Options {})
+    expect_fails("Feb 29.5Mon", Error.NotReadable, Options {})
+    expect_fails("Feb 30Mon", Error.NotReadable, Options {})
+}
+
 test "month names settle the order" {
     expect_reads("2015-15-May", "2015-05-15T00:00:00", Options {})
     expect_reads("Sep 03", "2003-09-03T00:00:00", Options {})
@@ -211,6 +252,7 @@ test "offsets are read with either sign convention" {
     expect_reads("2003-09-25T10:49:41.5-03:00", "2003-09-25T10:49:41.5-03:00", Options {})
     expect_reads("2003-09-25T10:49:41+03:00", "2003-09-25T10:49:41+03:00", Options {})
     expect_reads("20030925T104941+0300", "2003-09-25T10:49:41+03:00", Options {})
+    expect_reads("20030925T104941.5-0300", "2003-09-25T10:49:41.5-03:00", Options {})
     // "GMT+3" means that 3 hours more are GMT.
     expect_reads("10:00 GMT+3", "2003-09-25T10:00:00-03:00", Options {})
     assert parse("10:00 GMT+3", DEFAULT)?.zone == Zone.Offset { seconds: -10800, name: .None }
@@ -221,6 +263,9 @@ test "offsets are read with either sign convention" {
 }
 
 test "all names of UTC are UTC" {
+    expect_reads("2014 January 19 09:00 UTC", "2014-01-19T09:00:00+00:00", Options {})
+    expect_reads("2004-05-01T12:00 GMT", "2004-05-01T12:00:00+00:00", Options {})
+    expect_reads("1986-07-05T08:15:30z", "1986-07-05T08:15:30+00:00", Options {})
     for text in ["10:00Z", "10:00 z", "10:00 UTC", "10:00 GMT", "10:00+00:00", "10:00 -0", "10:00 GMT+0"] {
         assert parse(text, DEFAULT)?.zone == Zone.utc()
     }
@@ -234,6 +279,17 @@ test "an unknown zone is a name and never a guess" {
     // A name needs a time before it, capitals, and at most five letters.
     expect_fails("BRST 10:00", Error.NotReadable, Options {})
     expect_fails("10:00 brst", Error.NotReadable, Options {})
+}
+
+test "zone names and offsets have limits" {
+    assert parse("10:00 ABCDE", DEFAULT)?.zone == Zone.Named("ABCDE")
+    for text in ["10:00 ABCDEF", "10:00 -0300 EST", "10:00 -0300 (ES)"] {
+        expect_fails(text, Error.NotReadable, Options {})
+    }
+    // Python's timedelta ends at 999999999 days.
+    assert parse("10:00 -23999999976:00", DEFAULT)?.zone == Zone.Offset { seconds: -86399999913600, name: .None }
+    expect_fails("10:00 -23999999977:00", Error.Overflow, Options {})
+    expect_fails("10:00 +24000000000:00", Error.Overflow, Options {})
 }
 
 test "zones of the caller give names an offset" {
@@ -264,6 +320,21 @@ test "fuzzy finds the date in a sentence" {
     expect_reads("Meet me at 3:00AM on December 3rd, 2003 at the AM/PM on Sunset", "2003-12-03T03:00:00", Options { fuzzy: true })
     expect_reads("Jan 29, 1945 14:45 AM I going to see you there?", "1945-01-29T14:45:00", Options { fuzzy: true })
     expect_reads("2017-07-17 06:15:", "2017-07-17T06:15:00", Options { fuzzy: true })
+}
+
+test "misreads what the original misreads" {
+    // Its tests mark these as wrong and leave them so. A better answer here would be a difference.
+    expect_reads(" 06AD May 19", "2019-05-06T00:00:00", Options {})
+    expect_reads("1,700", "0700-01-25T00:00:00", Options {})
+    expect_reads("£14.99 (25% off, until April 20)", "2014-04-25T20:00:00", Options { fuzzy: true })
+    expect_reads(
+        "2012 MARTIN CHILDREN'S IRREVOCABLE TRUST u/a/d NOVEMBER 7, 2012", "2012-11-07T20:12:00", Options { fuzzy: true },
+    )
+    for text in ["201712", "0031 Nov 03", "31 ad", "1991041310:19:24", "1237 PM BRST Mon Oct 30 2017"] {
+        expect_fails(text, Error.ImpossibleDate, Options {})
+    }
+    expect_fails("Frid Dec 30, 2016", Error.NotReadable, Options {})
+    expect_fails("A.D.2001", Error.NotReadable, Options {})
 }
 
 test "parse_with_tokens answers what it skipped" {
@@ -299,6 +370,7 @@ test "own month and weekday names" {
 test "digits and spaces of any script, and NUL" {
     expect_reads("२००३-०९-२५", "2003-09-25T00:00:00", Options {})
     expect_reads("25\u{a0}Sep\u{3000}2003", "2003-09-25T00:00:00", Options {})
+    expect_reads("25\u{1c}Sep\u{1f}2003", "2003-09-25T00:00:00", Options {})
     expect_reads("\0\0August 29, 1924", "1924-08-29T00:00:00", Options {})
     expect_fails("10²", Error.NotReadable, Options {})
 }
@@ -306,6 +378,7 @@ test "digits and spaces of any script, and NUL" {
 test "fractions are cut to microseconds and exact in sixtieths" {
     expect_reads("5.6h", "2003-09-25T05:36:00", Options {})
     expect_reads("5.6m", "2003-09-25T00:05:36", Options {})
+    expect_reads("5.05m", "2003-09-25T00:05:03", Options {})
     expect_reads("5.6s", "2003-09-25T00:00:05.6", Options {})
     expect_reads("00:12:10.01", "2003-09-25T00:12:10.01", Options {})
     expect_reads("10:20:30.1234569", "2003-09-25T10:20:30.123456", Options {})
@@ -314,10 +387,10 @@ test "fractions are cut to microseconds and exact in sixtieths" {
 }
 
 test "texts that are not readable" {
-    let texts: [str; 16] = [
-        "", " ", "shouldfail", "AM", "13:44 AM", "January 25, 1921 23:13 PM",
+    let texts: [str; 19] = [
+        "", " ", "01/Foo/2007", "UTC+0", "shouldfail", "AM", "13:44 AM", "January 25, 1921 23:13 PM",
         "201A-01-01T23:58:39.239769+03:00", "1: test", "Nan", "infinity", "04/04/32/423",
-        "04/04/04 +32423", "04/04/0d4", "10:00 +", "Jan-", "1 2 3 4 5",
+        "04/04/04 +32423", "04/04/0d4", "54.512s", "10:00 +", "Jan-", "1 2 3 4 5",
     ]
     for text in texts { expect_fails(text, Error.NotReadable, Options {}) }
 }
@@ -343,6 +416,27 @@ test "a default outside the years 1 to 9999 is refused" {
     assert (try parse("10:00", day(0, 1, 1))) is .Err(.ImpossibleDate)
     assert (try parse("10:00", day(std.i32.MAX, 12, 31))) is .Err(.ImpossibleDate)
     assert (try parse("Mon 1/1/1", day(std.i32.MIN, 1, 1))) is .Err(_)
+}
+
+test "the limits of Python's numbers decide what is readable" {
+    // 28 digits: 59 only when the product is rounded, 58 when it still fits.
+    let threes = std.text.repeat("3", 25)
+    expect_reads("10:20.98$threes", "2003-09-25T10:20:58", Options {})
+    expect_reads("10:20.983$threes", "2003-09-25T10:20:59", Options {})
+    // 28 digits and a 5: half to even rounds up, and one less does not.
+    let nines_27 = std.text.repeat("9", 27)
+    expect_reads("10:20.04${nines_27}5", "2003-09-25T10:20:03", Options {})
+    expect_reads("10:20.04${nines_27}4", "2003-09-25T10:20:02", Options {})
+    let zeros = std.text.repeat("0", 27)
+    expect_fails("1${zeros}h", Error.Overflow, Options {})
+    expect_fails("10${zeros}h", Error.NotReadable, Options {})
+    // 4300 digits.
+    let nines = std.text.repeat("9", 4300)
+    expect_fails("Jan-$nines", Error.Overflow, Options {})
+    expect_fails("Jan-9$nines", Error.NotReadable, Options {})
+    // Leap years are known in years of any length: here 29 February can be a day, there not.
+    expect_fails("Feb 4${zeros}00 29Mon", Error.Overflow, Options {})
+    expect_fails("Feb 4${zeros}01 29Mon", Error.NotReadable, Options {})
 }
 
 test "long texts do no harm" {

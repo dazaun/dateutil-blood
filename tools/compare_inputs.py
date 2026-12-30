@@ -112,6 +112,9 @@ def fraction(r):
         return "".join(r.choice("0123456789") for _ in range(r.randint(1, 9)))
     if kind < 0.8:
         return "".join(r.choice("0123456789") for _ in range(r.randint(25, 34)))
+    if kind < 0.85:  # 28 digits and a 5, a tie, just below a whole number of sixtieths
+        whole, zeros = r.randint(1, 19) * 5, r.choice(["", "0"])
+        return zeros + str(whole * 10 ** 27 - 5).zfill(29) + r.choice(["", "0", "1"])
     # Near a whole number of sixtieths, where the rounding to 28 digits shows.
     digits = str((r.randint(0, 60) * 10 ** 45) // 60 + r.randint(-2, 2) * 10 ** r.randint(0, 20))
     return digits.replace("-", "").zfill(45)[:r.randint(1, 45)]

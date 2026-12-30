@@ -15,10 +15,10 @@ priv struct Fields {
     year: i64
     month: i64
     day: i64
-    hour: i64
-    minute: i64
-    second: i64
-    microsecond: i64
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    microsecond: i64 = 0
     /// Nanoseconds below one microsecond. The original has none; they pass through unchanged.
     extra_nanos: u32 = 0
 }

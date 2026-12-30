@@ -11,7 +11,7 @@ pub struct NthWeekday {
 }
 
 /// The parts of a `RelativeDelta`. Plural names move a date, singular names replace a part of it.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 pub struct Parts {
     pub years: i64 = 0
     pub months: i64 = 0
@@ -42,7 +42,7 @@ pub struct Parts {
 
 /// A calendar step. Its parts are kept in one normal form, so equal steps compare equal: 14 months
 /// are 1 year and 2 months, but 40 days stay 40 days, because months differ in length.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 pub struct RelativeDelta {
     priv parts: Parts
 }
@@ -158,7 +158,8 @@ impl std.Show for RelativeDelta {
         let empty_len = s.len()
         let moves: [(str, i64); 8] = [
             ("years", p.years), ("months", p.months), ("days", p.days), ("leapdays", p.leapdays),
-            ("hours", p.hours), ("minutes", p.minutes), ("seconds", p.seconds), ("microseconds", p.microseconds),
+            ("hours", p.hours), ("minutes", p.minutes), ("seconds", p.seconds),
+            ("microseconds", p.microseconds),
         ]
         for part in moves {
             if part.1 != 0 {

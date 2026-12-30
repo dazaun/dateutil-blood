@@ -16,7 +16,8 @@ priv fn read_number(tokens: Vec<Token>, at: u64, rules: Rules, mut r: Reading) -
         return at
     }
 
-    if form.len() == 6 || (form.len() > 6 && dot_position(form) == 6) {
+    // Six characters, so also `54.512`, which then has no digits where they must be.
+    if form.len() == 6 || dot_position(form) == 6 {
         read_six_digits(form, mut r)?
         return at
     }

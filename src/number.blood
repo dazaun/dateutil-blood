@@ -137,12 +137,10 @@ priv fn sixtieths_of(fraction: [u8]) -> i64 {
     let top = middle / LIMB
     middle = middle % LIMB
 
-    // Round away as many digits as spilled.
-    let unit: u64 = if top >= 10 { 100 } else { 10 }
-    let kept = bottom / unit
-    let dropped = bottom % unit
-    if dropped * 2 > unit || (dropped * 2 == unit && kept % 2 == 1) { kept += 1 }
-    if kept * unit >= LIMB { middle += 1 }
+    // The spilled digits push as many out at the end. The product ends in 0, so only the second of
+    // two can round up, and there is never a tie.
+    if top >= 10 { bottom += 50 }
+    if bottom >= LIMB { middle += 1 }
     if middle >= LIMB { top += 1 }
     if zeros == 1 { (top / 10).to_i64() } else { top.to_i64() }
 }

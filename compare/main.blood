@@ -279,7 +279,8 @@ priv fn parts_field(field: str) -> dateutil.Parts fails { BadLine } {
         let pair = item.split("=")
         if pair[0] == "weekday" {
             let nth = pair[1].split(":")
-            p.weekday = .Some(dateutil.NthWeekday { weekday: WEEKDAYS[number(nth[0])?.to_u64()], n: number(nth[1])? })
+            let weekday = WEEKDAYS[number(nth[0])?.to_u64()]
+            p.weekday = .Some(dateutil.NthWeekday { weekday, n: number(nth[1])? })
             continue
         }
         let n = number(pair[1])?

@@ -63,6 +63,12 @@ test "days of the year" {
     assert moved("2010-01-01", Parts { yearday: .Some(15) })? == "2010-01-15T00:00:00"
     assert moved("2000-01-01", Parts { nlyearday: .Some(260) })? == "2000-09-17T00:00:00"
     assert moved("2000-01-01", Parts { yearday: .Some(366) })? == "2000-12-31T00:00:00"
+    assert moved("2004-01-01", Parts { yearday: .Some(60) })? == "2004-02-29T00:00:00"
+    assert moved("2004-01-01", Parts { month: .Some(2), day: .Some(29), leapdays: 1 })? == "2004-02-29T00:00:00"
+    assert moved("2004-01-01", Parts { month: .Some(3), leapdays: 1 })? == "2004-03-02T00:00:00"
+    assert moved("2003-01-01", Parts { month: .Some(3), leapdays: 1 })? == "2003-03-01T00:00:00"
+    // 0 counts as not given.
+    assert moved("2004-01-05", Parts { month: .Some(0), day: .Some(0), yearday: .Some(0) })? == "2004-01-05T00:00:00"
     assert (try relativedelta(yearday: .Some(367))) is .Err(.ImpossibleDate)
 }
 
@@ -84,6 +90,8 @@ test "the difference in calendar units" {
 test "steps have one normal form" {
     assert relativedelta(months: 273)? == relativedelta(years: 22, months: 9)?
     assert relativedelta(weeks: 1, hours: -25)? == relativedelta(days: 6, hours: -1)?
+    assert relativedelta(weeks: 1, months: 14, yearday: .Some(32))?.parts()
+        == Parts { years: 1, months: 2, days: 7, month: .Some(2), day: .Some(1) }
     assert relativedelta(weeks: 8, days: 6)?.weeks() == 8 && relativedelta(days: -8)?.weeks() == -1
     let once = relativedelta(weekday: .Some(NthWeekday { weekday: .Mon, n: 0 }))?
     assert once == relativedelta(weekday: .Some(NthWeekday { weekday: .Mon }))?

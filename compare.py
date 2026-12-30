@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Compares this package with python-dateutil on the same inputs and lists every difference.
 
-    python3 compare.py                      # all inputs, seed 1
-    python3 compare.py --seed 7 --count 1   # another seed, 0.01 to 10 times the inputs
-    python3 compare.py --only parse         # one part: parse, iso or delta
+    python3 compare.py --original dateutil                       # all inputs, seed 1
+    python3 compare.py --original dateutil --seed 7 --count 0.1  # another seed, a tenth of the inputs
+    python3 compare.py --original dateutil --only parse          # one part: parse, iso or delta
 
-It needs `blood` on the PATH and the original, by default from /ref/dateutil (see --original).
+It needs `blood` on the PATH, a checkout of python-dateutil for --original, and its dependency `six`.
 The exit code is 0 when there is no difference outside the known ones.
 
-The known differences are rules in `original_*` below, each marked KNOWN and described in
+The known differences are rules in tools/compare_original.py, each marked KNOWN and described in
 README.md. No rule looks at a particular input.
 """
 import argparse
@@ -29,8 +29,7 @@ def parse_arguments():
     options.add_argument("--seed", type=int, default=1)
     options.add_argument("--count", type=float, default=1.0, help="factor on the number of generated inputs")
     options.add_argument("--only", choices=["parse", "iso", "delta"])
-    options.add_argument("--original", default="/ref/dateutil/src:/ref/deps", help="PYTHONPATH of python-dateutil")
-    options.add_argument("--tests", default="/ref/dateutil/tests", help="its tests, for their examples")
+    options.add_argument("--original", required=True, help="a checkout of python-dateutil")
     options.add_argument("--show", type=int, default=20, help="how many differences to print per part")
     options.add_argument("--jobs", type=int, default=os.cpu_count())
     return options.parse_args()
@@ -66,7 +65,8 @@ def compare_chunk(task):
 
 def main():
     options = parse_arguments()
-    sys.path[:0] = [HERE] + options.original.split(":")
+    sys.path[:0] = [HERE, os.path.join(options.original, "src")]
+    tests = os.path.join(options.original, "tests")
     # The original looks up zone names in the local time zone. This one has no name it could match.
     os.environ["TZ"] = "<-00>0"
     time.tzset()
@@ -81,9 +81,9 @@ def main():
     tasks = []
     for part, total in compare_inputs.TOTALS.items():
         if options.only in (None, part):
-            tasks.append((part, options.seed, 0, 0, options.tests))  # the examples of the tests
+            tasks.append((part, options.seed, 0, 0, tests))  # the examples of the tests
             chunks = max(1, round(total * options.count / CHUNK))
-            tasks += [(part, options.seed, n, CHUNK, options.tests) for n in range(1, chunks + 1)]
+            tasks += [(part, options.seed, n, CHUNK, tests) for n in range(1, chunks + 1)]
 
     started = time.time()
     counts, kinds, differences = collections.Counter(), collections.defaultdict(collections.Counter), collections.defaultdict(list)
