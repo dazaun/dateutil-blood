@@ -1,0 +1,55 @@
+/// What kind of character a code point is, as the original sees it through Python's `str`.
+///
+/// Letters have a table of their own because `std.text.is_alphabetic` also counts combining marks and
+/// letter numbers such as `Ⅷ`, which Python does not.
+namespace dateutil
+
+@derive(Copy, Eq)
+priv enum CharClass {
+    Letter
+    /// A decimal digit of any script, with its value.
+    Decimal(u8)
+    /// A digit without a decimal value, such as `²`: it joins a number, which is then unreadable.
+    OtherDigit
+    Space
+    Other
+}
+
+priv fn classify(c: std.text.Char) -> CharClass {
+    if c < 0x80 { return classify_ascii(c.to_u8()) }
+    if in_ranges(LETTER_RANGES, c) { return .Letter }
+    let zeros = count_up_to(DECIMAL_ZEROS, c)
+    if zeros > 0 {
+        let value = c - DECIMAL_ZEROS[zeros - 1]
+        if value < 10 { return .Decimal(value.to_u8()) }
+    }
+    if in_ranges(OTHER_DIGIT_RANGES, c) { return .OtherDigit }
+    if std.text.is_whitespace(c) { return .Space }
+    .Other
+}
+
+priv fn classify_ascii(b: u8) -> CharClass {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return .Letter }
+    if b >= '0' && b <= '9' { return .Decimal(b - '0') }
+    // Python also counts the four separators 0x1c to 0x1f as white space.
+    if b == ' ' || (b >= 0x09 && b <= 0x0d) || (b >= 0x1c && b <= 0x1f) { return .Space }
+    .Other
+}
+
+/// How many entries of the sorted `table` are at most `c`.
+priv fn count_up_to(table: [u32], c: u32) -> u64 {
+    let low: u64 = 0
+    let high: u64 = table.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if table[middle] <= c { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// `ranges` holds pairs of first and last code point. After an odd count `c` is inside a pair,
+/// after an even count it is inside only when it is the last code point of the pair before.
+priv fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let n = count_up_to(ranges, c)
+    n % 2 == 1 || (n > 0 && ranges[n - 1] == c)
+}

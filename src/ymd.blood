@@ -1,0 +1,135 @@
+/// Decides which of the date numbers is the year, the month and the day.
+namespace dateutil
+
+/// The date numbers in the order of the text. A month name, a number above 100 and a number of
+/// three or more digits already say what they are.
+priv struct DateNumbers {
+    values: [i64; 3] = [0, 0, 0]
+    len: u64 = 0
+    year_at: Option<u64> = .None
+    month_at: Option<u64> = .None
+    /// A number has three digits or more, so `0031` is the year 31 and not 2031.
+    has_century: bool = false
+}
+
+@derive(Copy)
+priv struct YearMonthDay {
+    year: Option<i64> = .None
+    month: Option<i64> = .None
+    day: Option<i64> = .None
+}
+
+priv fn add_value(mut d: DateNumbers, value: i64) fails { Error } {
+    if d.len == 3 { fail Error.NotReadable }
+    d.values[d.len] = value
+    d.len += 1
+}
+
+priv fn add_year(mut d: DateNumbers, value: i64) fails { Error } {
+    if d.year_at.is_some() { fail Error.NotReadable }
+    d.year_at = .Some(d.len)
+    add_value(mut d, value)?
+}
+
+priv fn add_month(mut d: DateNumbers, value: i64) fails { Error } {
+    if d.month_at.is_some() { fail Error.NotReadable }
+    d.month_at = .Some(d.len)
+    add_value(mut d, value)?
+}
+
+/// Adds a number as it was written: from three digits on it is a year.
+priv fn add_written(mut d: DateNumbers, form: [u8]) fails { Error } {
+    let value = read_int(form)?
+    if form.len() > 2 {
+        d.has_century = true
+        add_year(mut d, value)?
+    } else {
+        add_value(mut d, value)?
+    }
+}
+
+/// Adds a number by its value alone: only above 100 it is a year.
+priv fn add_decimal(mut d: DateNumbers, n: Decimal) fails { Error } {
+    if n.whole > 100 || (n.whole == 100 && n.has_fraction) {
+        add_year(mut d, n.whole)?
+    } else {
+        add_value(mut d, n.whole)?
+    }
+}
+
+/// Whether `n` can be the day next to the month and year found so far. Without a year, February
+/// has 29 days.
+priv fn could_be_day(d: DateNumbers, n: Decimal) -> bool fails { Error } {
+    let last: i64 = match (d.month_at, d.year_at) {
+        (.None, _) => 31,
+        (.Some(m), .None) => days_in_month(2000, d.values[m])?,
+        (.Some(m), .Some(y)) => days_in_month(d.values[y], d.values[m])?,
+    }
+    n.whole >= 1 && (n.whole < last || (n.whole == last && !n.has_fraction))
+}
+
+priv fn resolve(d: DateNumbers, yearfirst: bool, dayfirst: bool) -> YearMonthDay {
+    let (a, b, c) = (d.values[0], d.values[1], d.values[2])
+    let known: u64 = (if d.year_at.is_some() { 1 } else { 0 }) + (if d.month_at.is_some() { 1 } else { 0 })
+    if known == 2 || (known == 1 && d.len == 1) { return resolve_known(d) }
+    match d.len {
+        0 => YearMonthDay {},
+        1 => year_or_day(a),
+        2 => match d.month_at {
+            .Some(m) => YearMonthDay { month: .Some(d.values[m]), ..year_or_day(d.values[1 - m]) },
+            .None => resolve_two(a, b, dayfirst),
+        },
+        _ => match d.month_at {
+            // Apr-2003-25, else Apr-25-2003.
+            .Some(0) => if b > 31 { ymd(b, a, c) } else { ymd(c, a, b) },
+            // 99-Jan-01, else 01-Jan-99: a two-digit year is usually written by hand, day first.
+            .Some(1) => if a > 31 || (yearfirst && c <= 31) { ymd(a, b, c) } else { ymd(c, b, a) },
+            // 01-99-Jan, else 99-01-Jan.
+            .Some(_) => if b > 31 { ymd(b, c, a) } else { ymd(a, c, b) },
+            .None => resolve_three(a, b, c, d.year_at == .Some(0), yearfirst, dayfirst),
+        },
+    }
+}
+
+priv fn ymd(year: i64, month: i64, day: i64) -> YearMonthDay {
+    YearMonthDay { year: .Some(year), month: .Some(month), day: .Some(day) }
+}
+
+/// All numbers are known, or the one of three that is not must be the day.
+priv fn resolve_known(d: DateNumbers) -> YearMonthDay {
+    let known = YearMonthDay {}
+    if d.year_at is .Some(y) { known.year = .Some(d.values[y]) }
+    if d.month_at is .Some(m) { known.month = .Some(d.values[m]) }
+    if d.len == 3 {
+        if d.year_at is .Some(y) && d.month_at is .Some(m) { known.day = .Some(d.values[3 - y - m]) }
+    }
+    known
+}
+
+priv fn year_or_day(n: i64) -> YearMonthDay {
+    if n > 31 { YearMonthDay { year: .Some(n) } } else { YearMonthDay { day: .Some(n) } }
+}
+
+priv fn resolve_two(a: i64, b: i64, dayfirst: bool) -> YearMonthDay {
+    if a > 31 {
+        YearMonthDay { year: .Some(a), month: .Some(b) } // 99-01
+    } else if b > 31 {
+        YearMonthDay { month: .Some(a), year: .Some(b) } // 01-99
+    } else if dayfirst && b <= 12 {
+        YearMonthDay { day: .Some(a), month: .Some(b) } // 13-01
+    } else {
+        YearMonthDay { month: .Some(a), day: .Some(b) } // 01-13
+    }
+}
+
+priv fn resolve_three(
+    a: i64, b: i64, c: i64, starts_with_year: bool, yearfirst: bool, dayfirst: bool,
+) -> YearMonthDay {
+    if a > 31 || starts_with_year || (yearfirst && b <= 12 && c <= 31) {
+        if dayfirst && c <= 12 { ymd(a, c, b) } else { ymd(a, b, c) } // 99-13-01, 99-01-13
+    } else if a > 12 || (dayfirst && b <= 12) {
+        ymd(c, b, a) // 13-01-99
+    } else {
+        ymd(c, a, b) // 01-13-99
+    }
+}

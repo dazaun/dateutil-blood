@@ -1,0 +1,80 @@
+/// Building a date and time from parts that were not checked yet, with the original's limits.
+namespace dateutil
+
+/// The original hands every part to C as an `int`. A part outside it is an overflow, even when
+/// another part is impossible.
+priv const C_INT_MIN: i64 = -2147483648
+priv const C_INT_MAX: i64 = 2147483647
+
+priv const FIRST_YEAR: i32 = 1
+priv const LAST_YEAR: i32 = 9999
+
+/// The parts of a date and time as plain numbers. Nothing about them is checked.
+@derive(Copy)
+priv struct Fields {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    microsecond: i64
+    /// Nanoseconds below one microsecond. The original has none; they pass through unchanged.
+    extra_nanos: u32 = 0
+}
+
+priv fn fields_of(dt: std.time.DateTime) -> Fields {
+    let nano: u32 = dt.time.nano
+    Fields {
+        year: dt.date.year.to_i64(),
+        month: dt.date.month.to_i64(),
+        day: dt.date.day.to_i64(),
+        hour: dt.time.hour.to_i64(),
+        minute: dt.time.minute.to_i64(),
+        second: dt.time.second.to_i64(),
+        microsecond: (nano / 1000).to_i64(),
+        extra_nanos: nano % 1000,
+    }
+}
+
+priv fn build_datetime(f: Fields) -> std.time.DateTime fails { Error } {
+    for part in [f.year, f.month, f.day, f.hour, f.minute, f.second, f.microsecond] {
+        if part < C_INT_MIN || part > C_INT_MAX { fail Error.Overflow }
+    }
+    if !within(f.year, FIRST_YEAR.to_i64(), LAST_YEAR.to_i64()) { fail Error.ImpossibleDate }
+    if !within(f.day, 1, days_in_month(f.year, f.month)?) { fail Error.ImpossibleDate }
+    if !within(f.hour, 0, 23) || !within(f.minute, 0, 59) || !within(f.second, 0, 59) {
+        fail Error.ImpossibleDate
+    }
+    if !within(f.microsecond, 0, 999999) { fail Error.ImpossibleDate }
+    std.time.DateTime {
+        date: std.time.Date {
+            year: f.year.to_i32(),
+            month: std.time.Month(f.month.to_u8()),
+            day: std.time.Day(f.day.to_u8()),
+        },
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(f.hour.to_u8()),
+            minute: std.time.Minute(f.minute.to_u8()),
+            second: std.time.Second(f.second.to_u8()),
+            nano: std.time.Nano(f.microsecond.to_u32() * 1000 + f.extra_nanos),
+        },
+    }
+}
+
+priv fn within(n: i64, low: i64, high: i64) -> bool { n >= low && n <= high }
+
+/// The length of a month in any year, also one no date can have: the calendar repeats every 400
+/// years. Only the month can be wrong.
+priv fn days_in_month(year: i64, month: i64) -> i64 fails { Error } {
+    if !within(month, 1, 12) { fail Error.ImpossibleDate }
+    let same_calendar = 2000 + std.i64.rem_floor(year, 400)
+    std.time.days_in_month(same_calendar.to_i32(), std.time.Month(month.to_u8())).to_i64()
+}
+
+/// `dt` moved by whole days. Leaving the years 1 to 9999 is an overflow.
+priv fn move_days(dt: std.time.DateTime, days: i64) -> std.time.DateTime fails { Error } {
+    let .Some(date) = std.time.add_days_checked(dt.date, days) else { fail Error.Overflow }
+    if date.year < FIRST_YEAR || date.year > LAST_YEAR { fail Error.Overflow }
+    std.time.DateTime { date, time: dt.time }
+}

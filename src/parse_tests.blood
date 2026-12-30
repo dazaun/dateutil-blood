@@ -1,0 +1,414 @@
+/// `parse`: the cases of the original's test_parser.py in groups, the errors, and properties.
+namespace dateutil
+
+/// The default date of the original's tests.
+priv const DEFAULT: std.time.DateTime = std.time.DateTime {
+    date: std.time.Date { year: 2003, month: 9, day: 25 },
+    time: MIDNIGHT,
+}
+
+priv const MIDNIGHT: std.time.TimeOfDay = std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }
+
+/// Two-digit years of the original's tests count from the present. Any year from 2016 to 2026 works.
+priv const TEST_YEAR: Option<i32> = .Some(2026)
+
+priv fn day(year: i32, month: std.time.Month, day: std.time.Day) -> std.time.DateTime {
+    std.time.DateTime { date: std.time.Date { year, month, day }, time: MIDNIGHT }
+}
+
+/// `want` is ISO 8601 with the offset, if any.
+priv fn expect_reads(text: str, want: str, move options: Options) needs { std.test.Asserts } {
+    options.century_year = TEST_YEAR
+    let got = match try parse(text, DEFAULT, options) {
+        .Ok(parsed) => parsed.to_iso(),
+        .Err(error) => "$error",
+    }
+    assert "$text: $got" == "$text: $want"
+}
+
+priv fn expect_fails(text: str, want: Error, options: Options) needs { std.test.Asserts } {
+    let got = match try parse(text, DEFAULT, options) {
+        .Ok(parsed) => parsed.to_iso(),
+        .Err(error) => "$error",
+    }
+    assert "$text: $got" == "$text: $want"
+}
+
+test "reads complete dates in many orders" {
+    let cases: [(str, str); 43] = [
+        ("2003-09-25T10", "2003-09-25T10:00:00"),
+        ("2003-09-25", "2003-09-25T00:00:00"),
+        ("20030925T104941", "2003-09-25T10:49:41"),
+        ("20030925T1049", "2003-09-25T10:49:00"),
+        ("20030925T10", "2003-09-25T10:00:00"),
+        ("20030925", "2003-09-25T00:00:00"),
+        ("199709020908", "1997-09-02T09:08:00"),
+        ("19970902090807", "1997-09-02T09:08:07"),
+        ("09-25-2003", "2003-09-25T00:00:00"),
+        ("25-09-2003", "2003-09-25T00:00:00"),
+        ("10-09-2003", "2003-10-09T00:00:00"),
+        ("10-09-03", "2003-10-09T00:00:00"),
+        ("2003.09.25", "2003-09-25T00:00:00"),
+        ("09.25.2003", "2003-09-25T00:00:00"),
+        ("25.09.2003", "2003-09-25T00:00:00"),
+        ("10.09.2003", "2003-10-09T00:00:00"),
+        ("10.09.03", "2003-10-09T00:00:00"),
+        ("2003/09/25", "2003-09-25T00:00:00"),
+        ("09/25/2003", "2003-09-25T00:00:00"),
+        ("25/09/2003", "2003-09-25T00:00:00"),
+        ("10/09/2003", "2003-10-09T00:00:00"),
+        ("10/09/03", "2003-10-09T00:00:00"),
+        ("2003 09 25", "2003-09-25T00:00:00"),
+        ("09 25 2003", "2003-09-25T00:00:00"),
+        ("25 09 2003", "2003-09-25T00:00:00"),
+        ("10 09 2003", "2003-10-09T00:00:00"),
+        ("10 09 03", "2003-10-09T00:00:00"),
+        ("25 09 03", "2003-09-25T00:00:00"),
+        ("03 25 Sep", "2003-09-25T00:00:00"),
+        ("25 03 Sep", "2025-09-03T00:00:00"),
+        ("Wed, July 10, '96", "1996-07-10T00:00:00"),
+        ("July 4, 1976", "1976-07-04T00:00:00"),
+        ("7 4 1976", "1976-07-04T00:00:00"),
+        ("4 jul 1976", "1976-07-04T00:00:00"),
+        ("4 Jul 1976", "1976-07-04T00:00:00"),
+        ("7-4-76", "1976-07-04T00:00:00"),
+        ("19760704", "1976-07-04T00:00:00"),
+        ("950404 122212", "1995-04-04T12:22:12"),
+        ("3rd of May 2001", "2001-05-03T00:00:00"),
+        ("1st of May 2003", "2003-05-01T00:00:00"),
+        ("13NOV2017", "2017-11-13T00:00:00"),
+        ("0003-03-04", "0003-03-04T00:00:00"),
+        ("December.0031.30", "0031-12-30T00:00:00"),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options {}) }
+}
+
+test "reads dates with times" {
+    let cases: [(str, str); 17] = [
+        ("Thu Sep 25 10:36:28 2003", "2003-09-25T10:36:28"),
+        ("Thu Sep 25 2003", "2003-09-25T00:00:00"),
+        ("2003-09-25T10:49:41", "2003-09-25T10:49:41"),
+        ("2003-09-25T10:49", "2003-09-25T10:49:00"),
+        ("2003-09-25 10:49:41,502", "2003-09-25T10:49:41.502"),
+        ("  July   4 ,  1976   12:01:02   am  ", "1976-07-04T00:01:02"),
+        ("1996.July.10 AD 12:08 PM", "1996-07-10T12:08:00"),
+        ("0:01:02 on July 4, 1976", "1976-07-04T00:01:02"),
+        ("July 4, 1976 12:01:02 am", "1976-07-04T00:01:02"),
+        ("Mon Jan  2 04:24:27 1995", "1995-01-02T04:24:27"),
+        ("04.04.95 00:22", "1995-04-04T00:22:00"),
+        ("Jan 1 1999 11:23:34.578", "1999-01-01T11:23:34.578"),
+        ("5th of March 2001", "2001-03-05T00:00:00"),
+        ("0099-01-01T00:00:00", "0099-01-01T00:00:00"),
+        ("0031-01-01T00:00:00", "0031-01-01T00:00:00"),
+        ("20080227T21:26:01.123456789", "2008-02-27T21:26:01.123456"),
+        ("2016-12-21 04.2h", "2016-12-21T04:12:00"),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options {}) }
+}
+
+test "fills missing parts from the default" {
+    let cases: [(str, str); 14] = [
+        ("Thu Sep 25 10:36:28", "2003-09-25T10:36:28"),
+        ("Thu Sep 10:36:28", "2003-09-25T10:36:28"),
+        ("Thu 10:36:28", "2003-09-25T10:36:28"),
+        ("Sep 10:36:28", "2003-09-25T10:36:28"),
+        ("10:36:28", "2003-09-25T10:36:28"),
+        ("10:36", "2003-09-25T10:36:00"),
+        ("Sep 2003", "2003-09-25T00:00:00"),
+        ("Sep", "2003-09-25T00:00:00"),
+        ("2003", "2003-09-25T00:00:00"),
+        ("Wed", "2003-10-01T00:00:00"),
+        ("Wednesday", "2003-10-01T00:00:00"),
+        ("October", "2003-10-25T00:00:00"),
+        ("31-Dec-00", "2000-12-31T00:00:00"),
+        ("0:01:02", "2003-09-25T00:01:02"),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options {}) }
+}
+
+test "reads hours, minutes and seconds with units" {
+    let cases: [(str, str); 16] = [
+        ("10h36m28.5s", "2003-09-25T10:36:28.5"),
+        ("10h36m28s", "2003-09-25T10:36:28"),
+        ("10h36m", "2003-09-25T10:36:00"),
+        ("10h", "2003-09-25T10:00:00"),
+        ("10 h 36", "2003-09-25T10:36:00"),
+        ("10 h 36.5", "2003-09-25T10:36:30"),
+        ("36 m 5", "2003-09-25T00:36:05"),
+        ("36 m 5 s", "2003-09-25T00:36:05"),
+        ("36 m 05", "2003-09-25T00:36:05"),
+        ("36 m 05 s", "2003-09-25T00:36:05"),
+        ("01h02m03", "2003-09-25T01:02:03"),
+        ("01h02", "2003-09-25T01:02:00"),
+        ("01h02s", "2003-09-25T01:00:02"),
+        ("01m02", "2003-09-25T00:01:02"),
+        ("01m02h", "2003-09-25T02:01:00"),
+        ("2004 10 Apr 11h30m", "2004-04-10T11:30:00"),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options {}) }
+}
+
+test "reads morning and afternoon" {
+    let cases: [(str, str); 14] = [
+        ("10h am", "2003-09-25T10:00:00"),
+        ("10h pm", "2003-09-25T22:00:00"),
+        ("10am", "2003-09-25T10:00:00"),
+        ("10pm", "2003-09-25T22:00:00"),
+        ("10:00 am", "2003-09-25T10:00:00"),
+        ("10:00 pm", "2003-09-25T22:00:00"),
+        ("10:00am", "2003-09-25T10:00:00"),
+        ("10:00pm", "2003-09-25T22:00:00"),
+        ("10:00a.m", "2003-09-25T10:00:00"),
+        ("10:00p.m", "2003-09-25T22:00:00"),
+        ("10:00a.m.", "2003-09-25T10:00:00"),
+        ("10:00p.m.", "2003-09-25T22:00:00"),
+        ("12h 01m02s am", "2003-09-25T00:01:02"),
+        ("12:08 PM", "2003-09-25T12:08:00"),
+    ]
+    for case in cases { expect_reads(case.0, case.1, Options {}) }
+}
+
+test "a day beyond the end of the month becomes its last day" {
+    assert parse("April 2009", day(2010, 1, 31))?.to_iso() == "2009-04-30T00:00:00"
+    assert parse("Feb 2007", day(2010, 1, 31))?.to_iso() == "2007-02-28T00:00:00"
+    assert parse("Feb 2008", day(2010, 1, 31))?.to_iso() == "2008-02-29T00:00:00"
+}
+
+test "dayfirst and yearfirst decide ambiguous dates" {
+    expect_reads("10-09-2003", "2003-09-10T00:00:00", Options { dayfirst: true })
+    expect_reads("10.09.2003", "2003-09-10T00:00:00", Options { dayfirst: true })
+    expect_reads("10/09/2003", "2003-09-10T00:00:00", Options { dayfirst: true })
+    expect_reads("10 09 2003", "2003-09-10T00:00:00", Options { dayfirst: true })
+    expect_reads("2010-09-03", "2010-09-03T00:00:00", Options { yearfirst: true })
+    expect_reads("090107", "2007-09-01T00:00:00", Options {})
+    expect_reads("090107", "2009-01-07T00:00:00", Options { yearfirst: true })
+    expect_reads("090107", "2007-01-09T00:00:00", Options { dayfirst: true })
+    expect_reads("090107", "2009-07-01T00:00:00", Options { yearfirst: true, dayfirst: true })
+    expect_reads("2015 09 25", "2015-09-25T00:00:00", Options { yearfirst: true, dayfirst: true })
+}
+
+test "month names settle the order" {
+    expect_reads("2015-15-May", "2015-05-15T00:00:00", Options {})
+    expect_reads("Sep 03", "2003-09-03T00:00:00", Options {})
+    expect_reads("Sep of 03", "2003-09-25T00:00:00", Options {})
+    expect_reads("02:17NOV2017", "2017-11-25T02:17:00", Options {})
+    expect_reads("AD2001", "2001-09-25T00:00:00", Options {})
+}
+
+test "two-digit years count from the given year" {
+    assert parse("1/2/75", DEFAULT, century_year: .Some(2026))?.datetime.date.year == 2075
+    assert parse("1/2/76", DEFAULT, century_year: .Some(2026))?.datetime.date.year == 1976
+    assert parse("1/2/48", DEFAULT, century_year: .Some(1999))?.datetime.date.year == 2048
+    assert parse("1/2/49", DEFAULT, century_year: .Some(1999))?.datetime.date.year == 1949
+    // Without one, from the year of the default.
+    assert parse("1/2/53", DEFAULT)?.datetime.date.year == 1953
+    assert parse("1/2/52", DEFAULT)?.datetime.date.year == 2052
+}
+
+test "offsets are read with either sign convention" {
+    expect_reads("20030925T104941-0300", "2003-09-25T10:49:41-03:00", Options {})
+    expect_reads("Thu, 25 Sep 2003 10:49:41 -0300", "2003-09-25T10:49:41-03:00", Options {})
+    expect_reads("2003-09-25T10:49:41.5-03:00", "2003-09-25T10:49:41.5-03:00", Options {})
+    expect_reads("2003-09-25T10:49:41+03:00", "2003-09-25T10:49:41+03:00", Options {})
+    expect_reads("20030925T104941+0300", "2003-09-25T10:49:41+03:00", Options {})
+    // "GMT+3" means that 3 hours more are GMT.
+    expect_reads("10:00 GMT+3", "2003-09-25T10:00:00-03:00", Options {})
+    assert parse("10:00 GMT+3", DEFAULT)?.zone == Zone.Offset { seconds: -10800, name: .None }
+    assert parse("10:00 BRST+3", DEFAULT)?.zone == Zone.Offset { seconds: -10800, name: .Some("BRST") }
+    assert parse("10:00 -0300 (BRST)", DEFAULT)?.zone == Zone.Offset { seconds: -10800, name: .Some("BRST") }
+    // Not a real offset, but the text says so.
+    assert parse("10:00 +99:99", DEFAULT)?.zone == Zone.Offset { seconds: 362340, name: .None }
+}
+
+test "all names of UTC are UTC" {
+    for text in ["10:00Z", "10:00 z", "10:00 UTC", "10:00 GMT", "10:00+00:00", "10:00 -0", "10:00 GMT+0"] {
+        assert parse(text, DEFAULT)?.zone == Zone.utc()
+    }
+}
+
+test "an unknown zone is a name and never a guess" {
+    let p = parse("Thu Sep 25 10:36:28 BRST 2003", DEFAULT)?
+    assert p.zone == Zone.Named("BRST")
+    assert p.to_iso() == "2003-09-25T10:36:28"
+    assert parse("Tuesday, April 12, 1952 AD 3:30:42pm PST", DEFAULT)?.zone == Zone.Named("PST")
+    // A name needs a time before it, capitals, and at most five letters.
+    expect_fails("BRST 10:00", Error.NotReadable, Options {})
+    expect_fails("10:00 brst", Error.NotReadable, Options {})
+}
+
+test "zones of the caller give names an offset" {
+    let zones: Vec<ZoneOffset> = [ZoneOffset { name: "BRST", seconds: -10800 }, ZoneOffset { name: "UTC", seconds: -28800 }]
+    let options = Options { zones: move zones }
+    let brst = Zone.Offset { seconds: -10800, name: .Some("BRST") }
+    assert parse("Thu Sep 25 10:36:28 BRST 2003", DEFAULT, options)?.zone == brst
+    assert parse("2003 10:36:28 BRST 25 Sep Thu", DEFAULT, options)?.zone == brst
+    assert parse("10:00 BRST+5", DEFAULT, options)?.zone == brst
+    assert parse("10:00 UTC", DEFAULT, options)?.zone == Zone.Offset { seconds: -28800, name: .Some("UTC") }
+}
+
+test "ignoretz drops the zone" {
+    for text in ["1994-11-05T08:15:30-05:00", "1994-11-05T08:15:30Z", "November 5, 1994, 8:15:30 am EST"] {
+        let p = parse(text, DEFAULT, ignoretz: true)?
+        assert p.zone == Zone.Unstated && p.to_iso() == "1994-11-05T08:15:30"
+    }
+}
+
+test "fuzzy finds the date in a sentence" {
+    expect_reads(
+        "Today is 25 of September of 2003, exactly at 10:49:41 with timezone -03:00.",
+        "2003-09-25T10:49:41-03:00", Options { fuzzy: true },
+    )
+    expect_reads("I have a meeting on March 1, 1974.", "1974-03-01T00:00:00", Options { fuzzy: true })
+    expect_reads("On June 8th, 2020, I am going to be the first man on Mars", "2020-06-08T00:00:00", Options { fuzzy: true })
+    expect_reads("Meet me at the AM/PM on Sunset at 3:00 AM on December 3rd, 2003", "2003-12-03T03:00:00", Options { fuzzy: true })
+    expect_reads("Meet me at 3:00AM on December 3rd, 2003 at the AM/PM on Sunset", "2003-12-03T03:00:00", Options { fuzzy: true })
+    expect_reads("Jan 29, 1945 14:45 AM I going to see you there?", "1945-01-29T14:45:00", Options { fuzzy: true })
+    expect_reads("2017-07-17 06:15:", "2017-07-17T06:15:00", Options { fuzzy: true })
+}
+
+test "parse_with_tokens answers what it skipped" {
+    let text = "Today is 25 of September of 2003, exactly at 10:49:41 with timezone -03:00."
+    let (_, skipped) = parse_with_tokens(text, DEFAULT)?
+    let want: Vec<str> = ["Today is ", "of ", ", exactly at ", " with timezone ", "."]
+    assert skipped == want
+    let (p, more) = parse_with_tokens("http://biz.yahoo.com/ipo/p/600221.html", DEFAULT, century_year: TEST_YEAR)?
+    let want_more: Vec<str> = ["http://biz.yahoo.com/ipo/p/", ".html"]
+    assert p.to_iso() == "2060-02-21T00:00:00" && more == want_more
+}
+
+test "found tells the parts of the text from those of the default" {
+    let p = parse("Thu 10:36", DEFAULT)?
+    assert p.found == Found { weekday: true, hour: true, minute: true }
+    let q = parse("2003-09-25 10:36:28", DEFAULT)?
+    assert q.found == Found {
+        year: true, month: true, day: true, hour: true, minute: true, second: true, fraction: true,
+    }
+}
+
+test "own month and weekday names" {
+    let names: Vec<Name> = [
+        Name { text: "Сентябрь", means: .Month(9) },
+        Name { text: "Sa", means: .Weekday(.Sat) },
+    ]
+    let options = Options { names: move names }
+    assert parse("10 Сентябрь 2015 10:20", DEFAULT, options)?.to_iso() == "2015-09-10T10:20:00"
+    assert parse("10 СЕНТЯБРЬ 2015", DEFAULT, options)?.to_iso() == "2015-09-10T00:00:00"
+    assert parse("Sa 21. Jan 2017", DEFAULT, options)?.to_iso() == "2017-01-21T00:00:00"
+}
+
+test "digits and spaces of any script, and NUL" {
+    expect_reads("२००३-०९-२५", "2003-09-25T00:00:00", Options {})
+    expect_reads("25\u{a0}Sep\u{3000}2003", "2003-09-25T00:00:00", Options {})
+    expect_reads("\0\0August 29, 1924", "1924-08-29T00:00:00", Options {})
+    expect_fails("10²", Error.NotReadable, Options {})
+}
+
+test "fractions are cut to microseconds and exact in sixtieths" {
+    expect_reads("5.6h", "2003-09-25T05:36:00", Options {})
+    expect_reads("5.6m", "2003-09-25T00:05:36", Options {})
+    expect_reads("5.6s", "2003-09-25T00:00:05.6", Options {})
+    expect_reads("00:12:10.01", "2003-09-25T00:12:10.01", Options {})
+    expect_reads("10:20:30.1234569", "2003-09-25T10:20:30.123456", Options {})
+    // The original's 28 digits round this up to 59 seconds.
+    expect_reads("10:20.98333333333333333333333333333", "2003-09-25T10:20:59", Options {})
+}
+
+test "texts that are not readable" {
+    let texts: [str; 16] = [
+        "", " ", "shouldfail", "AM", "13:44 AM", "January 25, 1921 23:13 PM",
+        "201A-01-01T23:58:39.239769+03:00", "1: test", "Nan", "infinity", "04/04/32/423",
+        "04/04/04 +32423", "04/04/0d4", "10:00 +", "Jan-", "1 2 3 4 5",
+    ]
+    for text in texts { expect_fails(text, Error.NotReadable, Options {}) }
+}
+
+test "dates and times that do not exist" {
+    // In the second text 2015 is the hour of "PM".
+    let texts: [str; 10] = [
+        "0000 Jun 20", "Jan 20, 2015 PM", "Feb 30, 2007", "0-100", "2014-15-25", "2014-02-28 22:64", "2014-02-28 22:14:64",
+        "2020-13-97T44:61:83", "Feb 29 2003", "24:00",
+    ]
+    for text in texts { expect_fails(text, Error.ImpossibleDate, Options {}) }
+    expect_fails("2014-02-28 25:16 PM", Error.ImpossibleDate, Options { fuzzy: true })
+}
+
+test "numbers too large for a date" {
+    expect_fails("Jan 1 99999999999", Error.Overflow, Options {})
+    expect_fails("10:00 +99999999999999:00", Error.Overflow, Options {})
+    // The next Monday after the last day.
+    assert (try parse("Mon", day(9999, 12, 31))) is .Err(.Overflow)
+}
+
+test "a default outside the years 1 to 9999 is refused" {
+    assert (try parse("10:00", day(0, 1, 1))) is .Err(.ImpossibleDate)
+    assert (try parse("10:00", day(std.i32.MAX, 12, 31))) is .Err(.ImpossibleDate)
+    assert (try parse("Mon 1/1/1", day(std.i32.MIN, 1, 1))) is .Err(_)
+}
+
+test "long texts do no harm" {
+    expect_long_fails(std.text.repeat("9", 5000), Error.Overflow)
+    expect_long_fails(std.text.repeat("a.", 5000), Error.NotReadable)
+    expect_long_fails(std.text.repeat("1-", 5000), Error.NotReadable)
+    let zeros = std.text.repeat("0", 5000)
+    assert parse("10:00:00.5$zeros", DEFAULT)?.to_iso() == "2003-09-25T10:00:00.5"
+}
+
+priv fn expect_long_fails(text: str, want: Error) needs { std.test.Asserts } {
+    assert (try parse(text, DEFAULT)).err() == .Some(want)
+    assert (try parse(text, DEFAULT, fuzzy: true)).is_err()
+}
+
+/// Any valid date and time with whole microseconds.
+priv fn draw_datetime(mut t: std.Tape) -> std.time.DateTime {
+    let days = std.time.days_from_civil(day(1, 1, 1).date) + t.pick(3652059).to_i64()
+    std.time.DateTime {
+        date: std.time.civil_from_days(days),
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(t.pick(24).to_u8()),
+            minute: std.time.Minute(t.pick(60).to_u8()),
+            second: std.time.Second(t.pick(60).to_u8()),
+            nano: std.time.Nano((t.pick(1000000) * 1000).to_u32()),
+        },
+    }
+}
+
+priv fn draw_zone(mut t: std.Tape) -> Zone {
+    match t.pick(3) {
+        0 => Zone.Unstated,
+        1 => Zone.utc(),
+        _ => Zone.Offset { seconds: (t.pick(1439).to_i64() + 1) * (if t.pick(2) == 0 { 60 } else { -60 }), name: .None },
+    }
+}
+
+test "a result written as ISO reads the same again" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let p = Parsed { datetime: draw_datetime(mut t), zone: draw_zone(mut t), found: Found {} }
+        let text = p.to_iso()
+        let by_parse = parse(text, DEFAULT)?
+        let by_isoparse = isoparse(text)?
+        assert by_parse.datetime == p.datetime && by_parse.zone == p.zone
+        assert by_isoparse.datetime == p.datetime && by_isoparse.zone == p.zone
+        assert by_parse.found == by_isoparse.found
+    }
+}
+
+test "any order of parts reads without a crash" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: [str; 24] = [
+        "Jan", "Monday", "10", "2003", "990101", "12.5", ":", "-", "/", ".", ",", " ", "+", "(", ")", "am", "h", "m",
+        "of", "UTC", "EST", "²", "é", "99999999999999999999999999999",
+    ]
+    for _ in 0u64..30u64 {
+        let text = ""
+        for _ in 0..t.pick(9) { text.push(parts[t.pick(24)]) }
+        for fuzzy in [false, true] {
+            // What parse answers stays inside the calendar, so it can be written and read again.
+            let is_sound = match try parse(text, DEFAULT, fuzzy: fuzzy) {
+                .Ok(p) => isoparse("${p.datetime}")?.datetime == p.datetime,
+                .Err(_) => true,
+            }
+            assert is_sound
+        }
+    }
+}

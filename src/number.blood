@@ -1,0 +1,167 @@
+/// Numbers in tokens. Everything here works on `Token.form`, where every digit is ASCII.
+namespace dateutil
+
+/// Python refuses to turn a longer digit text into an `int`, so the original cannot read it.
+priv const MAX_INT_DIGITS: u64 = 4300
+
+/// Python's `Decimal` works with 28 digits. This decides how a long fraction is rounded.
+priv const PRECISION: u64 = 28
+
+/// Numbers from here on are only "too large". It is a multiple of 400 and far above a C `int`.
+priv const HUGE: i64 = 400000000000000
+
+/// A numeric token, read as the original's `Decimal`.
+@derive(Copy)
+priv struct Decimal {
+    whole: i64
+    /// Whether the original can split off the fraction: it fails above 28 digits before the dot.
+    can_split: bool
+    has_fraction: bool
+    /// The fraction in sixtieths, cut to a whole number: minutes of an hour, seconds of a minute.
+    sixtieths: i64
+}
+
+/// Whether the token is a number to the original: digits, and maybe a dot with more digits.
+priv fn is_number(form: [u8]) -> bool {
+    let dot = dot_position(form)
+    dot > 0 && all_digits(form[0..dot]) && (dot == form.len() || all_digits(form[dot + 1..]))
+}
+
+/// Python reads these words as numbers, but not as numbers a date can use.
+priv fn is_endless_number(form: str) -> bool {
+    match form {
+        "nan" | "inf" | "infinity" => true,
+        _ => false,
+    }
+}
+
+priv fn read_decimal(form: [u8]) -> Decimal fails { Error } {
+    if !is_number(form) { fail Error.NotReadable }
+    let dot = dot_position(form)
+    let whole = form[0..dot]
+    let fraction: [u8] = if dot == form.len() { form[dot..] } else { form[dot + 1..] }
+    let whole_digits = whole.len() - leading_zeros(whole)
+    Decimal {
+        whole: folded_value(whole),
+        can_split: whole_digits <= PRECISION,
+        has_fraction: leading_zeros(fraction) < fraction.len(),
+        sixtieths: sixtieths_of(fraction),
+    }
+}
+
+/// Reads a token, or a part of one, that must be digits only.
+priv fn read_int(form: [u8]) -> i64 fails { Error } {
+    if form.is_empty() || !all_digits(form) || form.len() > MAX_INT_DIGITS { fail Error.NotReadable }
+    folded_value(form)
+}
+
+/// Seconds and microseconds from `SS` or `SS.ffffff`. Only the first six digits of the fraction
+/// are looked at.
+priv fn read_seconds(form: [u8]) -> (i64, i64) fails { Error } {
+    let dot = dot_position(form)
+    let seconds = read_int(form[0..dot])?
+    if dot == form.len() { return (seconds, 0) }
+    let fraction = form[dot + 1..]
+    if dot_position(fraction) < fraction.len() { fail Error.NotReadable }
+    let microseconds: i64 = 0
+    for i in 0u64..6u64 {
+        let digit: u8 = if i < fraction.len() { fraction[i] } else { '0' }
+        if !is_ascii_digit(digit) { fail Error.NotReadable }
+        microseconds = microseconds * 10 + (digit - '0').to_i64()
+    }
+    (seconds, microseconds)
+}
+
+/// The position of the first dot, or the length without one.
+priv fn dot_position(form: [u8]) -> u64 {
+    for i in 0..form.len() {
+        if form[i] == '.' { return i }
+    }
+    form.len()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn all_digits(form: [u8]) -> bool {
+    for b in form {
+        if !is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+/// Digits of any kind, also those without a value.
+priv fn is_digit_token(form: [u8]) -> bool {
+    for b in form {
+        if !is_ascii_digit(b) && b != VALUELESS_DIGIT { return false }
+    }
+    true
+}
+
+priv fn leading_zeros(digits: [u8]) -> u64 {
+    for i in 0..digits.len() {
+        if digits[i] != '0' { return i }
+    }
+    digits.len()
+}
+
+/// The value of `digits`. A number of any length is folded to one from `HUGE` on that is still too
+/// large and falls on the same leap year, which is all that the rules ask of it.
+priv fn folded_value(digits: [u8]) -> i64 {
+    let value: i64 = 0
+    for b in digits {
+        value = value * 10 + (b - '0').to_i64()
+        if value >= HUGE { value = HUGE + value % 400 }
+    }
+    value
+}
+
+priv const HALF_LIMB: u64 = 14
+priv const LIMB: u64 = 100_000_000_000_000
+
+/// `int(60 * fraction)` with `Decimal`'s rounding to 28 digits, half to even, before and after the
+/// multiplication. `0.98333333333333333333333333333` gives 59, although it is less.
+priv fn sixtieths_of(fraction: [u8]) -> i64 {
+    let zeros = leading_zeros(fraction)
+    // Below 0.01 the product is below 1.
+    if zeros >= 2 || zeros == fraction.len() { return 0 }
+    let digits = fraction[zeros..]
+
+    // The first 28 digits as two limbs of 14.
+    let high = padded_value(digits, 0)
+    let low = padded_value(digits, HALF_LIMB)
+    if rounds_up(digits, low % 2 == 1) { low += 1 }
+
+    // Times 60: at most two digits spill into `top`.
+    let middle = high * 60 + low * 60 / LIMB
+    let bottom = low * 60 % LIMB
+    let top = middle / LIMB
+    middle = middle % LIMB
+
+    // Round away as many digits as spilled.
+    let unit: u64 = if top >= 10 { 100 } else { 10 }
+    let kept = bottom / unit
+    let dropped = bottom % unit
+    if dropped * 2 > unit || (dropped * 2 == unit && kept % 2 == 1) { kept += 1 }
+    if kept * unit >= LIMB { middle += 1 }
+    if middle >= LIMB { top += 1 }
+    if zeros == 1 { (top / 10).to_i64() } else { top.to_i64() }
+}
+
+/// 14 digits from `start`, with zeros after the end.
+priv fn padded_value(digits: [u8], start: u64) -> u64 {
+    let value: u64 = 0
+    for i in start..start + HALF_LIMB {
+        let digit: u8 = if i < digits.len() { digits[i] - '0' } else { 0 }
+        value = value * 10 + digit.to_u64()
+    }
+    value
+}
+
+/// Whether cutting `digits` at 28 rounds up, half to even.
+priv fn rounds_up(digits: [u8], last_is_odd: bool) -> bool {
+    if digits.len() <= PRECISION { return false }
+    let next = digits[PRECISION]
+    if next != '5' { return next > '5' }
+    let rest = digits[PRECISION + 1..]
+    last_is_odd || leading_zeros(rest) < rest.len()
+}

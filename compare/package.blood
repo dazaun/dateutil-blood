@@ -1,0 +1,7 @@
+/// The program behind `compare.py`: one input per line in, one result per line out.
+Package {
+    name: "dateutil_compare"
+    entry: "dateutil_compare.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "dateutil", caps: [] }]
+}

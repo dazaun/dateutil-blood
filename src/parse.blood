@@ -1,0 +1,357 @@
+/// `parse`: reads a date and time in almost any written form.
+///
+/// The text becomes tokens (`lexer.blood`). One pass over them fills a `Reading`: numbers go through
+/// `numeric.blood`, which hands date numbers to `ymd.blood`; words and signs are handled here. Then
+/// the parts replace those of the default date.
+namespace dateutil
+
+/// A zone name of your own and its offset.
+pub struct ZoneOffset {
+    pub name: str
+    /// Seconds east of UTC.
+    pub seconds: i32
+}
+
+pub struct Options {
+    /// Reads `01/05/09` as 1 May instead of 5 January.
+    pub dayfirst: bool = false
+    /// Reads `01/05/09` as a day in 2001 instead of 2009.
+    pub yearfirst: bool = false
+    /// Skips words that are no part of a date, instead of refusing the text.
+    pub fuzzy: bool = false
+    /// Answers `Zone.Unstated` whatever zone the text names.
+    pub ignoretz: bool = false
+    /// Two-digit years land from 50 years before this year to 49 after it. `.None` takes the year of
+    /// the default date.
+    pub century_year: Option<i32> = .None
+    /// Offsets for zone names. They win over an offset in the text.
+    pub zones: Vec<ZoneOffset> = []
+    /// Month and weekday names besides the English ones.
+    pub names: Vec<Name> = []
+}
+
+/// Reads `text`. Parts it does not give come from `default`, usually today at midnight.
+///
+/// ```
+/// let p = dateutil.parse("3rd of Jan 2027 5pm", today)?
+/// let q = dateutil.parse("03/01/27", today, dayfirst: true)?
+/// ```
+pub fn parse(text: str, default: std.time.DateTime, options: Options = Options {}) -> Parsed fails { Error } {
+    read_text(text, default, options, options.fuzzy)?.0
+}
+
+/// Like `parse` with `fuzzy`, and answers the skipped pieces of the text as well.
+pub fn parse_with_tokens(
+    text: str, default: std.time.DateTime, options: Options = Options {},
+) -> (Parsed, Vec<str>) fails { Error } {
+    read_text(text, default, options, true)?
+}
+
+/// What one pass over the tokens has found so far.
+priv struct Reading {
+    date: DateNumbers = DateNumbers {}
+    weekday: Option<std.time.Weekday> = .None
+    hour: Option<i64> = .None
+    minute: Option<i64> = .None
+    second: Option<i64> = .None
+    microsecond: Option<i64> = .None
+    half_day: Option<HalfDay> = .None
+    zone_name: Option<str> = .None
+    zone_offset: Option<i64> = .None
+    /// Positions of the tokens without a meaning.
+    skipped: Vec<u64> = []
+}
+
+/// How the tokens are to be read.
+priv struct Rules {
+    fuzzy: bool
+    pivot: i64
+    names: Vec<Name>
+}
+
+priv fn read_text(
+    text: str, default: std.time.DateTime, options: Options, fuzzy: bool,
+) -> (Parsed, Vec<str>) fails { Error } {
+    let tokens = tokenize(text)
+    let pivot = (options.century_year ?? default.date.year).to_i64()
+    let rules = Rules { fuzzy, pivot, names: options.names.clone() }
+    let r = read_tokens(tokens, rules)?
+
+    let date = resolve(r.date, options.yearfirst, options.dayfirst)
+    if date.year is .Some(y) {
+        date.year = .Some(if r.date.has_century { y } else { full_year(y, pivot) })
+    }
+    settle_utc(mut r)
+    if is_empty_reading(r, date) { fail Error.NotReadable }
+
+    let datetime = fill_from_default(r, date, default)?
+    let zone = if options.ignoretz { Zone.Unstated } else { zone_of(r, options.zones)? }
+    let found = Found {
+        year: date.year.is_some(),
+        month: date.month.is_some(),
+        day: date.day.is_some(),
+        weekday: r.weekday.is_some(),
+        hour: r.hour.is_some(),
+        minute: r.minute.is_some(),
+        second: r.second.is_some(),
+        fraction: r.microsecond.is_some(),
+    }
+    (Parsed { datetime, zone, found }, join_skipped(tokens, r.skipped))
+}
+
+/// The token at `i`. A rule that needs one more token than the text has cannot read the text.
+priv fn token_at(tokens: Vec<Token>, i: u64) -> view Token from { tokens } fails { Error } {
+    if i >= tokens.len() { fail Error.NotReadable }
+    tokens[i]
+}
+
+/// The form of the token at `i`, or an empty one after the end, which no rule matches.
+priv fn peek(tokens: Vec<Token>, i: u64) -> view str from { tokens } {
+    if i < tokens.len() { tokens[i].form } else { "" }
+}
+
+/// The first rule that fits a token wins, so their order matters: `a` is a half day before it is a
+/// word to skip, and `mar` is a month before anything looks for a zone.
+priv fn read_tokens(tokens: Vec<Token>, rules: Rules) -> Reading fails { Error } {
+    let r = Reading {}
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if is_endless_number(token.form) { fail Error.NotReadable }
+        if is_number(token.form) {
+            i = read_number(tokens, i, rules, mut r)?
+        } else if weekday_of(token, rules.names) is .Some(day) {
+            r.weekday = .Some(day)
+        } else if month_of(token, rules.names) is .Some(month) {
+            i = read_month(tokens, i, month, rules.pivot, mut r)?
+        } else if half_day_of(token.form) is .Some(half) {
+            if half_day_fits(r, rules.fuzzy)? {
+                r.hour = .Some(on_24_hour_clock(r.hour ?? 0, half))
+                r.half_day = .Some(half)
+            } else {
+                r.skipped.push(i)
+            }
+        } else if zone_name_fits(r, token) && r.zone_offset.is_none() {
+            i = read_zone_name(tokens, i, mut r)?
+        } else if r.hour.is_some() && is_sign(token.form) {
+            i = read_offset(tokens, i, false, mut r)?
+        } else if is_filler(token.form) || rules.fuzzy {
+            r.skipped.push(i)
+        } else {
+            fail Error.NotReadable
+        }
+        i += 1
+    }
+    r
+}
+
+/// A month name, with a day and year joined to it: `Jan-01`, `Jan-01-99`, `Jan of 01`. Answers the
+/// position of the last token used.
+priv fn read_month(
+    tokens: Vec<Token>, at: u64, month: i64, pivot: i64, mut r: Reading,
+) -> u64 fails { Error } {
+    add_month(mut r.date, month)?
+    let next = peek(tokens, at + 1)
+    if next == "-" || next == "/" {
+        add_written(mut r.date, token_at(tokens, at + 2)?.form)?
+        if peek(tokens, at + 3) != next { return at + 2 }
+        add_written(mut r.date, token_at(tokens, at + 4)?.form)?
+        return at + 4
+    }
+    let is_of = next == " " && peek(tokens, at + 2) == "of" && peek(tokens, at + 3) == " "
+    if is_of && at + 4 < tokens.len() {
+        // After "of" stands the year, never the day. Another word there is dropped.
+        let after = tokens[at + 4].form
+        if is_digit_token(after) { add_year(mut r.date, full_year(read_int(after)?, pivot))? }
+        return at + 4
+    }
+    at
+}
+
+/// Two-digit years land within 50 years of the pivot.
+priv fn full_year(year: i64, pivot: i64) -> i64 {
+    if year >= 100 { return year }
+    let near = year + std.i64.div_floor(pivot, 100) * 100
+    if near >= pivot + 50 { near - 100 } else if near < pivot - 50 { near + 100 } else { near }
+}
+
+/// Whether `am` or `pm` belongs to the hour before it. In a fuzzy text `a` and `am` are also plain
+/// words, so there a misfit is skipped.
+priv fn half_day_fits(r: Reading, fuzzy: bool) -> bool fails { Error } {
+    let has_12_hour = match r.hour {
+        .Some(hour) => hour <= 12,
+        .None => false,
+    }
+    if !has_12_hour && !fuzzy { fail Error.NotReadable }
+    has_12_hour && !(fuzzy && r.half_day.is_some())
+}
+
+priv fn on_24_hour_clock(hour: i64, half: HalfDay) -> i64 {
+    match half {
+        HalfDay.Pm if hour < 12 => hour + 12,
+        HalfDay.Am if hour == 12 => 0,
+        _ => hour,
+    }
+}
+
+priv fn is_sign(form: str) -> bool { form == "+" || form == "-" }
+
+/// A zone name only follows a time, and only the first one counts.
+priv fn zone_name_fits(r: Reading, token: Token) -> bool {
+    r.hour.is_some() && r.zone_name.is_none() && looks_like_zone(token)
+}
+
+/// A zone name, maybe with an offset: `BRST`, `GMT+3`.
+priv fn read_zone_name(tokens: Vec<Token>, at: u64, mut r: Reading) -> u64 fails { Error } {
+    let token = tokens[at]
+    if !is_sign(peek(tokens, at + 1)) {
+        r.zone_name = .Some(token.text.clone())
+        return at
+    }
+    // `GMT+3` is not GMT, so that name says nothing.
+    r.zone_name = if is_utc_name(token.form) { .None } else { .Some(token.text.clone()) }
+    // It means "my time plus 3 is GMT", the opposite of `+03:00`.
+    read_offset(tokens, at + 1, true, mut r)?
+}
+
+/// An offset from its sign on: `-0300`, `-03:00`, `-3`, maybe with the name of the zone after it,
+/// as in `-0300 (BRST)`. Answers the position of the last token used.
+priv fn read_offset(tokens: Vec<Token>, sign_at: u64, inverted: bool, mut r: Reading) -> u64 fails { Error } {
+    let digits: [u8] = token_at(tokens, sign_at + 1)?.form
+    let last = sign_at + 1
+    let hours: i64 = 0
+    let minutes: i64 = 0
+    if digits.len() == 4 {
+        hours = read_int(digits[0..2])?
+        minutes = read_int(digits[2..4])?
+    } else if peek(tokens, sign_at + 2) == ":" {
+        hours = read_int(digits)?
+        minutes = read_int(token_at(tokens, sign_at + 3)?.form)?
+        last = sign_at + 3
+    } else if digits.len() <= 2 {
+        hours = read_int(digits)?
+    } else {
+        fail Error.NotReadable
+    }
+    let is_west = (tokens[sign_at].form == "-") != inverted
+    let size = hours * 3600 + minutes * 60
+    r.zone_offset = .Some(if is_west { 0 - size } else { size })
+
+    let in_parentheses = is_filler(peek(tokens, last + 1))
+        && peek(tokens, last + 2) == "("
+        && peek(tokens, last + 4) == ")"
+    if in_parentheses {
+        let name = tokens[last + 3]
+        if name.form.len() >= 3 && zone_name_fits(r, name) {
+            r.zone_name = .Some(name.text.clone())
+            return last + 4
+        }
+    }
+    last
+}
+
+/// All ways to say UTC become the name `UTC` with offset 0. The names win over an offset that the
+/// text gives as well.
+priv fn settle_utc(mut r: Reading) {
+    if r.zone_name is .Some(name) {
+        if name == "Z" || name == "z" {
+            r.zone_name = .Some("UTC")
+            r.zone_offset = .Some(0)
+        } else if name == "UTC" || name == "GMT" {
+            r.zone_offset = .Some(0)
+        }
+    } else if r.zone_offset == .Some(0) {
+        r.zone_name = .Some("UTC")
+    }
+}
+
+priv fn is_empty_reading(r: Reading, date: YearMonthDay) -> bool {
+    let has_date = date.year.is_some() || date.month.is_some() || date.day.is_some()
+    let has_time = r.hour.is_some() || r.minute.is_some() || r.second.is_some()
+    // A zone and a half day are only read after an hour, a fraction only with seconds.
+    !has_date && !has_time && r.weekday.is_none()
+}
+
+/// The largest offset the original's `timedelta` holds, in days.
+priv const MAX_DELTA_DAYS: i64 = 999999999
+
+priv fn zone_of(r: Reading, zones: Vec<ZoneOffset>) -> Zone fails { Error } {
+    if r.zone_name is .Some(name) {
+        for zone in zones {
+            if zone.name == name {
+                return Zone.Offset { seconds: zone.seconds.to_i64(), name: .Some(name.clone()) }
+            }
+        }
+    }
+    match r.zone_offset {
+        .Some(0) => Zone.utc(),
+        .Some(seconds) => {
+            if !within(std.i64.div_floor(seconds, 86400), 0 - MAX_DELTA_DAYS, MAX_DELTA_DAYS) {
+                fail Error.Overflow
+            }
+            Zone.Offset { seconds, name: r.zone_name.clone() }
+        }
+        .None => match r.zone_name {
+            .Some(name) => Zone.Named(name.clone()),
+            .None => Zone.Unstated,
+        },
+    }
+}
+
+priv fn fill_from_default(
+    r: Reading, date: YearMonthDay, default: std.time.DateTime,
+) -> std.time.DateTime fails { Error } {
+    let f = fields_of(default)
+    f.year = date.year ?? f.year
+    f.month = date.month ?? f.month
+    f.hour = r.hour ?? f.hour
+    f.minute = r.minute ?? f.minute
+    f.second = r.second ?? f.second
+    if r.microsecond is .Some(micro) {
+        f.microsecond = micro
+        f.extra_nanos = 0
+    }
+    if date.day is .Some(day) {
+        f.day = day
+    } else {
+        // "Feb 2007" with a default on the 31st means the last day of February.
+        f.day = std.num.min(f.day, days_in_month(f.year, f.month)?)
+    }
+    let datetime = build_datetime(f)?
+    if date.day.is_some() { return datetime }
+    let .Some(weekday) = r.weekday else { return datetime }
+    // Without a day, a weekday means the next one from the default day on.
+    move_days(datetime, days_until(datetime.date, weekday))?
+}
+
+/// 0 to 6 days from `date` to the next `weekday`.
+priv fn days_until(date: std.time.Date, weekday: std.time.Weekday) -> i64 {
+    std.i64.rem_floor(weekday_number(weekday) - weekday_number(std.time.weekday(date)), 7)
+}
+
+/// Monday is 0.
+priv fn weekday_number(day: std.time.Weekday) -> i64 {
+    match day {
+        .Mon => 0,
+        .Tue => 1,
+        .Wed => 2,
+        .Thu => 3,
+        .Fri => 4,
+        .Sat => 5,
+        .Sun => 6,
+    }
+}
+
+/// The skipped tokens as text, with neighbours joined.
+priv fn join_skipped(tokens: Vec<Token>, skipped: Vec<u64>) -> Vec<str> {
+    let pieces: Vec<str> = []
+    for n in 0..skipped.len() {
+        let text = tokens[skipped[n]].text
+        if n > 0 && skipped[n - 1] + 1 == skipped[n] {
+            pieces[pieces.len() - 1].push(text)
+        } else {
+            pieces.push(text.clone())
+        }
+    }
+    pieces
+}

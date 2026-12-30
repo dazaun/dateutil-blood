@@ -1,0 +1,115 @@
+/// The words the reader knows. All lookups take `Token.form`, which is in lower case.
+namespace dateutil
+
+/// What a name of your own stands for.
+@derive(Copy, Eq)
+pub enum Meaning {
+    Month(std.time.Month)
+    Weekday(std.time.Weekday)
+}
+
+/// A month or weekday name in another language, compared without regard to case. It must be one
+/// word of letters, because the text is cut into such words first.
+pub struct Name {
+    pub text: str
+    pub means: Meaning
+}
+
+priv fn weekday_of(token: Token, names: [Name]) -> Option<std.time.Weekday> {
+    for name in names {
+        if name.means is .Weekday(day) && std.text.eq_fold(name.text, token.text) { return .Some(day) }
+    }
+    match token.form {
+        "mon" | "monday" => .Some(.Mon),
+        "tue" | "tuesday" => .Some(.Tue),
+        "wed" | "wednesday" => .Some(.Wed),
+        "thu" | "thursday" => .Some(.Thu),
+        "fri" | "friday" => .Some(.Fri),
+        "sat" | "saturday" => .Some(.Sat),
+        "sun" | "sunday" => .Some(.Sun),
+        _ => .None,
+    }
+}
+
+priv fn month_of(token: Token, names: [Name]) -> Option<i64> {
+    for name in names {
+        if name.means is .Month(month) && std.text.eq_fold(name.text, token.text) {
+            return .Some(month.to_i64())
+        }
+    }
+    match token.form {
+        "jan" | "january" => .Some(1),
+        "feb" | "february" => .Some(2),
+        "mar" | "march" => .Some(3),
+        "apr" | "april" => .Some(4),
+        "may" => .Some(5),
+        "jun" | "june" => .Some(6),
+        "jul" | "july" => .Some(7),
+        "aug" | "august" => .Some(8),
+        "sep" | "sept" | "september" => .Some(9),
+        "oct" | "october" => .Some(10),
+        "nov" | "november" => .Some(11),
+        "dec" | "december" => .Some(12),
+        _ => .None,
+    }
+}
+
+/// The unit a letter or word after a number gives it.
+@derive(Copy, Eq)
+priv enum Unit {
+    Hour
+    Minute
+    Second
+}
+
+priv fn unit_of(form: str) -> Option<Unit> {
+    match form {
+        "h" | "hour" | "hours" => .Some(.Hour),
+        "m" | "minute" | "minutes" => .Some(.Minute),
+        "s" | "second" | "seconds" => .Some(.Second),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HalfDay {
+    Am
+    Pm
+}
+
+priv fn half_day_of(form: str) -> Option<HalfDay> {
+    match form {
+        "am" | "a" => .Some(.Am),
+        "pm" | "p" => .Some(.Pm),
+        _ => .None,
+    }
+}
+
+/// Words and signs that carry no meaning of their own and may stand anywhere. `m` is left over
+/// from `a.m.`, and `t` separates date and time in ISO 8601.
+priv fn is_filler(form: str) -> bool {
+    match form {
+        " " | "." | "," | ";" | "-" | "/" | "'" => true,
+        "at" | "on" | "and" | "ad" | "m" | "t" | "of" => true,
+        "st" | "nd" | "rd" | "th" => true,
+        _ => false,
+    }
+}
+
+priv fn is_utc_name(form: str) -> bool {
+    match form {
+        "utc" | "gmt" | "z" => true,
+        _ => false,
+    }
+}
+
+/// Zone names are short and in capitals. A lone small `z` is the exception.
+priv fn looks_like_zone(token: Token) -> bool {
+    if token.form.len() > 5 { return false }
+    if token.text == "z" { return true }
+    let letters: [u8] = token.text
+    for b in letters {
+        if b < 'A' || b > 'Z' { return false }
+    }
+    true
+}

@@ -1,0 +1,159 @@
+/// Cuts a text into tokens: words, numbers, and single characters for everything else.
+///
+/// The difficulty is the dot. It separates in `Sep.20.2009` and is a decimal point in `4:30:21.447`,
+/// so a run of letters, digits and dots is read to its end before it is cut.
+namespace dateutil
+
+/// One token in two spellings.
+priv struct Token {
+    /// As written, for zone names and for the tokens a fuzzy reading skipped. White space is one
+    /// space, and a decimal comma is a dot.
+    text: str
+    /// One byte for every character, so that positions count characters and rules compare plain
+    /// ASCII: letters in lower case, decimal digits of any script as `0` to `9`, other digits as
+    /// `VALUELESS_DIGIT`, all else outside ASCII as `?`.
+    form: str
+}
+
+/// NUL is free for this: the lexer drops it from the text, as the original does.
+priv const VALUELESS_DIGIT: u8 = 0
+
+@derive(Copy)
+priv struct Char {
+    code: u32
+    class: CharClass
+    /// Where the next character starts.
+    next: u64
+}
+
+priv fn char_at(text: str, start: u64) -> Option<Char> {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        at += decoded.len
+        if decoded.c != 0 { return .Some(Char { code: decoded.c, class: classify(decoded.c), next: at }) }
+    }
+    .None
+}
+
+priv fn tokenize(text: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while char_at(text, at) is .Some(c) {
+        match c.class {
+            CharClass.Letter | CharClass.Decimal(_) | CharClass.OtherDigit => {
+                at = read_run(text, at, mut tokens)
+            }
+            CharClass.Space => {
+                tokens.push(Token { text: " ", form: " " })
+                at = c.next
+            }
+            CharClass.Other => {
+                let token = Token { text: "", form: "" }
+                push_char(mut token, c)
+                tokens.push(move token)
+                at = c.next
+            }
+        }
+    }
+    tokens
+}
+
+/// What a run holds so far. A dotted run may go from letters to digits and back after a dot.
+@derive(Copy, Eq)
+priv enum RunState {
+    Word
+    Number
+    DottedWord
+    DottedNumber
+}
+
+/// Reads the run that starts at `start`, pushes its tokens, and answers where it ends.
+priv fn read_run(text: str, start: u64, mut tokens: Vec<Token>) -> u64 {
+    // The run cut at every separator, with the separators as pieces of their own.
+    let pieces: Vec<Token> = [Token { text: "", form: "" }]
+    let state = RunState.Number
+    let length: u64 = 0
+    let dots: u64 = 0
+    let last: u32 = 0
+    // The original notes letters only when it looks at the character after them. So `1.a` stays
+    // whole at the end of the text and is cut anywhere else.
+    let has_letters = false
+    let at = start
+    while char_at(text, at) is .Some(c) {
+        if length == 0 {
+            state = if c.class == .Letter { .Word } else { .Number }
+        } else {
+            if state is .Word | .DottedWord { has_letters = true }
+            let .Some(next) = next_state(state, c, length, last) else { break }
+            state = next
+        }
+        if c.code == '.' || c.code == ',' {
+            if c.code == '.' { dots += 1 }
+            pieces.push(Token { text: "", form: "" })
+            push_char(mut pieces[pieces.len() - 1], c)
+            pieces.push(Token { text: "", form: "" })
+        } else {
+            push_char(mut pieces[pieces.len() - 1], c)
+        }
+        length += 1
+        last = c.code
+        at = c.next
+    }
+
+    let is_cut = has_letters || dots > 1 || last == '.' || last == ','
+    if is_cut {
+        for piece in move pieces {
+            if !piece.form.is_empty() { tokens.push(move piece) }
+        }
+    } else {
+        tokens.push(join_pieces(pieces, dots == 0))
+    }
+    at
+}
+
+/// The state after `c`, or `.None` when `c` does not belong to the run.
+priv fn next_state(state: RunState, c: Char, length: u64, last: u32) -> Option<RunState> {
+    let is_letter = c.class == .Letter
+    let is_digit = c.class is .Decimal(_) | .OtherDigit
+    let after_dot = last == '.'
+    match state {
+        RunState.Word if is_letter => .Some(.Word),
+        RunState.Word if c.code == '.' => .Some(.DottedWord),
+        RunState.Number if is_digit => .Some(.Number),
+        RunState.Number if c.code == '.' => .Some(.DottedNumber),
+        // A decimal comma needs two digits before it, as in the seconds of `10:49:41,502`.
+        RunState.Number if c.code == ',' && length >= 2 => .Some(.DottedNumber),
+        RunState.DottedWord if is_letter || c.code == '.' => .Some(.DottedWord),
+        RunState.DottedWord if is_digit && after_dot => .Some(.DottedNumber),
+        RunState.DottedNumber if is_digit || c.code == '.' => .Some(.DottedNumber),
+        RunState.DottedNumber if is_letter && after_dot => .Some(.DottedWord),
+        _ => .None,
+    }
+}
+
+priv fn join_pieces(pieces: Vec<Token>, comma_is_dot: bool) -> Token {
+    let whole = Token { text: "", form: "" }
+    for piece in pieces {
+        if comma_is_dot && piece.form == "," {
+            whole.text.push(".")
+            whole.form.push(".")
+        } else {
+            whole.text.push(piece.text)
+            whole.form.push(piece.form)
+        }
+    }
+    whole
+}
+
+priv fn push_char(mut token: Token, c: Char) {
+    std.text.push_scalar(mut token.text, c.code)
+    let form: u8 = match c.class {
+        CharClass.Decimal(value) => value + '0',
+        CharClass.OtherDigit => VALUELESS_DIGIT,
+        _ if c.code >= 0x80 => '?',
+        _ if c.code >= 'A' && c.code <= 'Z' => c.code.to_u8() + 32,
+        _ => c.code.to_u8(),
+    }
+    std.text.push_ascii(mut token.form, std.text.Ascii(form))
+}

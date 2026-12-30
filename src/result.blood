@@ -1,0 +1,87 @@
+/// What the readers answer, and the ways they fail.
+namespace dateutil
+
+/// Why a text or a calculation has no result.
+@derive(Copy, Eq, Hash)
+pub enum Error {
+    /// The text is not a date or time this package reads.
+    NotReadable
+    /// The parts were read, but no such date or time exists (30 February, 25 o'clock).
+    ImpossibleDate
+    /// A part or the result is outside what a date can hold (years 1 to 9999).
+    Overflow
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            Error.NotReadable => s.push("not a readable date or time"),
+            Error.ImpossibleDate => s.push("no such date or time"),
+            Error.Overflow => s.push("date or time out of range"),
+        }
+    }
+}
+
+/// The time zone a text names.
+@derive(Eq, Hash)
+pub enum Zone {
+    /// The text has no zone, or the caller asked to ignore it.
+    Unstated
+    /// Seconds east of UTC, and the name when the text gives one. UTC is `0` with name `UTC`.
+    /// The text decides the number, so `+99:99` arrives here as written.
+    Offset { seconds: i64, name: Option<str> }
+    /// A name whose offset only a time zone database or the computer knows. It is never guessed.
+    Named(str)
+}
+
+pub fn Zone.utc() -> Zone { Zone.Offset { seconds: 0, name: .Some("UTC") } }
+
+/// Which parts the text gave. The others come from the default (`parse`) or are the lowest
+/// value (`isoparse`).
+@derive(Copy, Eq, Hash, Default)
+pub struct Found {
+    pub year: bool = false
+    pub month: bool = false
+    pub day: bool = false
+    pub weekday: bool = false
+    pub hour: bool = false
+    pub minute: bool = false
+    pub second: bool = false
+    /// Also set when seconds are written without a fraction: the fraction is then exactly zero.
+    pub fraction: bool = false
+}
+
+/// A date and time read from a text. The fraction is in `datetime.time.nano`; at most six digits
+/// are read, as in the original.
+@derive(Eq, Hash)
+pub struct Parsed {
+    pub datetime: std.time.DateTime
+    pub zone: Zone
+    pub found: Found
+}
+
+/// ISO 8601, such as `2003-09-25T10:49:41.5-03:00`; UTC is written `+00:00`. `isoparse` reads it
+/// back when the offset is whole minutes below 24 hours. The name of a zone is not part of ISO
+/// 8601: a `Named` zone is left out, so check `zone` first when that matters.
+pub fn Parsed.to_iso(p: Parsed) -> str {
+    let out = "${p.datetime}"
+    if p.zone is .Offset { seconds, .. } { push_offset(mut out, seconds) }
+    out
+}
+
+priv fn push_offset(mut out: str, seconds: i64) {
+    out.push(if seconds < 0 { "-" } else { "+" })
+    let size: u64 = if seconds < 0 { (0 - seconds).to_u64() } else { seconds.to_u64() }
+    push_two_digits(mut out, size / 3600)
+    out.push(":")
+    push_two_digits(mut out, size / 60 % 60)
+    if size % 60 != 0 {
+        out.push(":")
+        push_two_digits(mut out, size % 60)
+    }
+}
+
+priv fn push_two_digits(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
+}

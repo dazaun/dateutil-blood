@@ -1,0 +1,359 @@
+/// `relativedelta`: calendar steps such as "one month later" or "the last Friday of the month", and
+/// the difference between two dates in years, months, days and so on.
+namespace dateutil
+
+/// The `n`th weekday from a day on, counting that day itself: `1` is the first one from there, `-1`
+/// the last one up to there. `0` means `1`.
+@derive(Copy, Eq, Hash)
+pub struct NthWeekday {
+    pub weekday: std.time.Weekday
+    pub n: i64 = 1
+}
+
+/// The parts of a `RelativeDelta`. Plural names move a date, singular names replace a part of it.
+@derive(Copy, Eq, Hash)
+pub struct Parts {
+    pub years: i64 = 0
+    pub months: i64 = 0
+    /// Counted as 7 days each.
+    pub weeks: i64 = 0
+    pub days: i64 = 0
+    pub hours: i64 = 0
+    pub minutes: i64 = 0
+    pub seconds: i64 = 0
+    pub microseconds: i64 = 0
+    /// Days to add when the result falls after February of a leap year.
+    pub leapdays: i64 = 0
+    /// `0` leaves the year, month or day as it is. A day after the end of the month means its last.
+    pub year: Option<i64> = .None
+    pub month: Option<i64> = .None
+    pub day: Option<i64> = .None
+    pub hour: Option<i64> = .None
+    pub minute: Option<i64> = .None
+    pub second: Option<i64> = .None
+    pub microsecond: Option<i64> = .None
+    /// Applied last, from the date that the other parts gave.
+    pub weekday: Option<NthWeekday> = .None
+    /// The day of the year, 1 to 366. Replaces `month` and `day`.
+    pub yearday: Option<i64> = .None
+    /// The same in a year without 29 February: 60 is always 1 March. Wins over `yearday`.
+    pub nlyearday: Option<i64> = .None
+}
+
+/// A calendar step. Its parts are kept in one normal form, so equal steps compare equal: 14 months
+/// are 1 year and 2 months, but 40 days stay 40 days, because months differ in length.
+@derive(Copy, Eq, Hash)
+pub struct RelativeDelta {
+    priv parts: Parts
+}
+
+/// Makes a step from its parts: `dateutil.relativedelta(months: 1, day: .Some(31))?`. Fails with
+/// `ImpossibleDate` for a day of the year above 366, and with `Overflow` when a part leaves `i64`.
+pub fn relativedelta(parts: Parts = Parts {}) -> RelativeDelta fails { Error } {
+    RelativeDelta { parts: normal_form(parts)? }
+}
+
+/// The parts in normal form: months below 12, hours below 24, minutes and seconds below 60, all with
+/// the sign of the whole. Weeks are in `days`, days of the year in `month` and `day`.
+pub fn RelativeDelta.parts(d: RelativeDelta) -> Parts { d.parts }
+
+/// The whole weeks in the days.
+pub fn RelativeDelta.weeks(d: RelativeDelta) -> i64 { d.parts.days / 7 }
+
+/// `dt` moved by `delta`. Singular parts replace first, then the plural parts are added, and the
+/// weekday comes last. A day that the month does not have becomes its last day: 31 January and one
+/// month is 28 or 29 February.
+pub fn add(dt: std.time.DateTime, delta: RelativeDelta) -> std.time.DateTime fails { Error } {
+    let p = delta.parts
+    let f = fields_of(dt)
+    f.year = checked_sum(nonzero_or(p.year, f.year), p.years)?
+    f.month = checked_sum(nonzero_or(p.month, f.month), p.months)?
+    // The normal form has at most 11 months, so one year is enough.
+    if p.months != 0 && f.month > 12 {
+        f.year = checked_sum(f.year, 1)?
+        f.month -= 12
+    } else if p.months != 0 && f.month < 1 {
+        f.year = checked_sum(f.year, -1)?
+        f.month += 12
+    }
+    f.day = std.num.min(nonzero_or(p.day, f.day), days_in_month(f.year, f.month)?)
+    f.hour = p.hour ?? f.hour
+    f.minute = p.minute ?? f.minute
+    f.second = p.second ?? f.second
+    if p.microsecond is .Some(micro) {
+        f.microsecond = micro
+        f.extra_nanos = 0
+    }
+    let start = build_datetime(f)?
+
+    let is_after_leap_day = f.month > 2 && days_in_month(f.year, 2)? == 29
+    let days = if is_after_leap_day { checked_sum(p.days, p.leapdays)? } else { p.days }
+    let moved = move_time(start, days, p)?
+    match p.weekday {
+        .Some(nth) => move_days(moved, days_to_weekday(moved.date, nth)?)?,
+        .None => moved,
+    }
+}
+
+/// `dt` moved back by `delta`. Singular parts replace, as in `add`.
+pub fn subtract(dt: std.time.DateTime, delta: RelativeDelta) -> std.time.DateTime fails { Error } {
+    add(dt, delta.negated()?)?
+}
+
+/// The step from `earlier` to `later`: adding it to `earlier` gives `later`. As many whole months as
+/// fit, then days and time. Negative when `later` is before `earlier`. Works in microseconds.
+pub fn difference(later: std.time.DateTime, earlier: std.time.DateTime) -> RelativeDelta fails { Error } {
+    let target = microseconds_of(later)?
+    let is_back = target < microseconds_of(earlier)?
+    let months = (later.date.year.to_i64() - earlier.date.year.to_i64()) * 12
+        + later.date.month.to_i64() - earlier.date.month.to_i64()
+    let reached = microseconds_of(add(earlier, relativedelta(months: months)?)?)?
+    // The day or time of `later` may come earlier in its month: then the last month is not whole.
+    while if is_back { target > reached } else { target < reached } {
+        months += if is_back { 1 } else { -1 }
+        reached = microseconds_of(add(earlier, relativedelta(months: months)?)?)?
+    }
+    // As in the original, a negative rest has whole seconds rounded down and positive microseconds.
+    let rest = target - reached
+    relativedelta(
+        months: months,
+        seconds: std.i64.div_floor(rest, 1000000),
+        microseconds: std.i64.rem_floor(rest, 1000000),
+    )?
+}
+
+/// Both steps as one. A singular part of `b` wins over that of `a`.
+pub fn RelativeDelta.plus(a: RelativeDelta, b: RelativeDelta) -> RelativeDelta fails { Error } {
+    let sum = each_plural(a.parts, b.parts) { x, y => checked_sum(x, y)? }?
+    relativedelta(with_singular(sum, b.parts, a.parts))?
+}
+
+/// `a` with the plural parts of `b` taken away. A singular part of `a` wins over that of `b`.
+pub fn RelativeDelta.minus(a: RelativeDelta, b: RelativeDelta) -> RelativeDelta fails { Error } {
+    let rest = each_plural(a.parts, b.parts) { x, y => checked_difference(x, y)? }?
+    relativedelta(with_singular(rest, a.parts, b.parts))?
+}
+
+/// The opposite direction. Singular parts and leap days stay.
+pub fn RelativeDelta.negated(d: RelativeDelta) -> RelativeDelta fails { Error } {
+    relativedelta(each_plural(d.parts, d.parts) { n, _ => checked_difference(0, n)? }?)?
+}
+
+/// Every plural part without its sign.
+pub fn RelativeDelta.absolute(d: RelativeDelta) -> RelativeDelta fails { Error } {
+    relativedelta(each_plural(d.parts, d.parts) { n, _ => checked_size(n)? }?)?
+}
+
+/// Every plural part times `factor`, each cut to a whole number: half of 3 days is 1 day. Divide with
+/// `1.0 / n`. A factor that is not finite is an overflow.
+pub fn RelativeDelta.times(d: RelativeDelta, factor: f64) -> RelativeDelta fails { Error } {
+    relativedelta(each_plural(d.parts, d.parts) { n, _ => scaled(n, factor)? }?)?
+}
+
+/// Written like the original's `repr`: `relativedelta(years=+1, day=31, weekday=FR(-1))`.
+impl std.Show for RelativeDelta {
+    fn show(d: Self, mut s: str) {
+        let p = d.parts
+        s.push("relativedelta(")
+        let empty_len = s.len()
+        let moves: [(str, i64); 8] = [
+            ("years", p.years), ("months", p.months), ("days", p.days), ("leapdays", p.leapdays),
+            ("hours", p.hours), ("minutes", p.minutes), ("seconds", p.seconds), ("microseconds", p.microseconds),
+        ]
+        for part in moves {
+            if part.1 != 0 {
+                push_part_name(mut s, part.0, empty_len)
+                push_signed(mut s, part.1)
+            }
+        }
+        show_replaced(mut s, "year", p.year, empty_len)
+        show_replaced(mut s, "month", p.month, empty_len)
+        show_replaced(mut s, "day", p.day, empty_len)
+        if p.weekday is .Some(nth) {
+            push_part_name(mut s, "weekday", empty_len)
+            s.push(WEEKDAY_CODES[weekday_number(nth.weekday).to_u64()])
+            s.push("(")
+            push_signed(mut s, nth.n)
+            s.push(")")
+        }
+        show_replaced(mut s, "hour", p.hour, empty_len)
+        show_replaced(mut s, "minute", p.minute, empty_len)
+        show_replaced(mut s, "second", p.second, empty_len)
+        show_replaced(mut s, "microsecond", p.microsecond, empty_len)
+        s.push(")")
+    }
+}
+
+priv const WEEKDAY_CODES: [str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+priv fn push_part_name(mut s: str, name: str, empty_len: u64) {
+    if s.len() > empty_len { s.push(", ") }
+    s.push(name)
+    s.push("=")
+}
+
+priv fn push_signed(mut s: str, n: i64) {
+    if n >= 0 { s.push("+") }
+    std.text.push_i64(mut s, n)
+}
+
+priv fn show_replaced(mut s: str, name: str, value: Option<i64>, empty_len: u64) {
+    if value is .Some(n) {
+        push_part_name(mut s, name, empty_len)
+        std.text.push_i64(mut s, n)
+    }
+}
+
+// ---- the normal form
+
+priv fn normal_form(given: Parts) -> Parts fails { Error } {
+    let p = Parts { weeks: 0, yearday: .None, nlyearday: .None, ..given }
+    p.days = checked_sum(given.days, checked_product(given.weeks, 7)?)?
+    set_day_of_year(given, mut p)?
+    if p.weekday is .Some(nth) && nth.n == 0 {
+        p.weekday = .Some(NthWeekday { weekday: nth.weekday, n: 1 })
+    }
+    carry(mut p.microseconds, mut p.seconds, 1000000)?
+    carry(mut p.seconds, mut p.minutes, 60)?
+    carry(mut p.minutes, mut p.hours, 60)?
+    carry(mut p.hours, mut p.days, 24)?
+    carry(mut p.months, mut p.years, 12)?
+    p
+}
+
+/// Moves what is too much for `low` to `high`. Division cuts toward zero, so the sign stays.
+priv fn carry(mut low: i64, mut high: i64, size: i64) fails { Error } {
+    high = checked_sum(high, low / size)?
+    low = low % size
+}
+
+/// The last day of every month in a year without 29 February. December ends one day later, so that
+/// day 366 is 32 December, which `add` clamps to the 31st.
+priv const LAST_DAYS: [i64; 12] = [31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 366]
+
+/// Turns a day of the year into a month and a day. Days after February are counted without the leap
+/// day, and one leap day is taken away again where there is one.
+priv fn set_day_of_year(given: Parts, mut p: Parts) fails { Error } {
+    let of_any_year = nonzero_or(given.nlyearday, 0)
+    let of_this_year = nonzero_or(given.yearday, 0)
+    let day = if of_any_year != 0 { of_any_year } else { of_this_year }
+    if day == 0 { return }
+    if of_any_year == 0 && day > 59 && day < 366 { p.leapdays = -1 }
+    let before: i64 = 0
+    for i in 0u64..12u64 {
+        if day <= LAST_DAYS[i] {
+            p.month = .Some(i.to_i64() + 1)
+            p.day = .Some(day - before)
+            return
+        }
+        before = LAST_DAYS[i]
+    }
+    fail Error.ImpossibleDate
+}
+
+/// `a` with `f` of both values in every plural part but the leap days, which no operation changes.
+priv fn each_plural(a: Parts, b: Parts, f: (i64, i64) -> i64 fails E) -> Parts fails E {
+    Parts {
+        years: f(a.years, b.years)?,
+        months: f(a.months, b.months)?,
+        days: f(a.days, b.days)?,
+        hours: f(a.hours, b.hours)?,
+        minutes: f(a.minutes, b.minutes)?,
+        seconds: f(a.seconds, b.seconds)?,
+        microseconds: f(a.microseconds, b.microseconds)?,
+        ..a
+    }
+}
+
+/// `p` with the singular parts and leap days of `first`, or of `second` where `first` has none.
+priv fn with_singular(p: Parts, first: Parts, second: Parts) -> Parts {
+    Parts {
+        leapdays: if first.leapdays != 0 { first.leapdays } else { second.leapdays },
+        year: given_or(first.year, second.year),
+        month: given_or(first.month, second.month),
+        day: given_or(first.day, second.day),
+        hour: given_or(first.hour, second.hour),
+        minute: given_or(first.minute, second.minute),
+        second: given_or(first.second, second.second),
+        microsecond: given_or(first.microsecond, second.microsecond),
+        weekday: given_or(first.weekday, second.weekday),
+        ..p
+    }
+}
+
+priv fn given_or<T: std.Copy>(first: Option<T>, second: Option<T>) -> Option<T> {
+    if first.is_some() { first } else { second }
+}
+
+// ---- moving a date
+
+/// The original treats a replaced year, month or day of 0 as not given.
+priv fn nonzero_or(value: Option<i64>, other: i64) -> i64 {
+    match value {
+        .Some(n) if n != 0 => n,
+        _ => other,
+    }
+}
+
+priv const DAY_NANOS: i64 = 86400000000000
+
+/// Moves `dt` by `days` and the hours and smaller parts of `p`. In normal form those are below one
+/// day each, so nanoseconds fit.
+priv fn move_time(dt: std.time.DateTime, days: i64, p: Parts) -> std.time.DateTime fails { Error } {
+    let moved = nanos_of_day(dt.time)
+        + ((p.hours * 60 + p.minutes) * 60 + p.seconds) * 1000000000
+        + p.microseconds * 1000
+    let whole_days = checked_sum(days, std.i64.div_floor(moved, DAY_NANOS))?
+    let nanos = std.i64.rem_floor(moved, DAY_NANOS)
+    let seconds = nanos / 1000000000
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour((seconds / 3600).to_u8()),
+        minute: std.time.Minute((seconds / 60 % 60).to_u8()),
+        second: std.time.Second((seconds % 60).to_u8()),
+        nano: std.time.Nano((nanos % 1000000000).to_u32()),
+    }
+    move_days(std.time.DateTime { date: dt.date, time }, whole_days)?
+}
+
+priv fn nanos_of_day(t: std.time.TimeOfDay) -> i64 {
+    let nano: u32 = t.nano
+    ((t.hour.to_i64() * 60 + t.minute.to_i64()) * 60 + t.second.to_i64()) * 1000000000 + nano.to_i64()
+}
+
+/// Microseconds since 1970. `DateTime` itself allows years whose microseconds do not fit.
+priv fn microseconds_of(dt: std.time.DateTime) -> i64 fails { Error } {
+    if !within(dt.date.year.to_i64(), FIRST_YEAR.to_i64(), LAST_YEAR.to_i64()) { fail Error.Overflow }
+    std.time.days_from_civil(dt.date) * (DAY_NANOS / 1000) + nanos_of_day(dt.time) / 1000
+}
+
+priv fn days_to_weekday(from: std.time.Date, nth: NthWeekday) -> i64 fails { Error } {
+    let more_weeks = checked_product(checked_sum(checked_size(nth.n)?, -1)?, 7)?
+    if nth.n > 0 { return checked_sum(more_weeks, days_until(from, nth.weekday))? }
+    // Back to the last such day: as far as the next one is away, less one week.
+    let back = std.i64.rem_floor(0 - days_until(from, nth.weekday), 7)
+    checked_difference(0, checked_sum(more_weeks, back)?)?
+}
+
+// ---- numbers that may leave i64
+
+priv fn checked_sum(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow { .. } => fail Error.Overflow }
+}
+
+priv fn checked_product(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_mul(b) catch { std.Overflow { .. } => fail Error.Overflow }
+}
+
+priv fn checked_difference(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_sub(b) catch { std.Overflow { .. } => fail Error.Overflow }
+}
+
+priv fn checked_size(n: i64) -> i64 fails { Error } { if n < 0 { checked_difference(0, n)? } else { n } }
+
+priv fn scaled(n: i64, factor: f64) -> i64 fails { Error } {
+    let product = n.to_f64() * factor
+    // From -2 to the 63rd up to, but not with, 2 to the 63rd. This is also false for NaN.
+    let is_inside = product >= -9223372036854775808.0 && product < 9223372036854775808.0
+    if !is_inside { fail Error.Overflow }
+    product.to_i64()
+}

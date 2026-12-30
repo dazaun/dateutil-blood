@@ -1,0 +1,309 @@
+/// Answers one line for every input line, for `compare.py`. The fields of a line are separated by
+/// tabs, and the first one names the reader. Text fields are percent-encoded, so that any byte can
+/// be sent.
+///
+/// - `parse  FLAGS DEFAULT YEAR ZONES NAMES TEXT`: flags are the first letters of the options, `t` is
+///   `parse_with_tokens`
+/// - `iso  FORM SEPARATOR TEXT`: the form is `full`, `date`, `time` or `zone`
+/// - `delta  OPERATION DATETIME DATETIME PARTS PARTS FACTOR`: what an operation does not use is ignored
+///
+/// Every answer starts with `ok` or `error`.
+namespace dateutil_compare
+
+/// The line does not follow the protocol. It means a mistake in `compare.py`.
+@derive(Copy)
+pub struct BadLine {}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let bytes = input.view_of()
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            answer_line(bytes[start..i], mut out)
+            start = i + 1
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn answer_line(line: [u8], mut out: std.bytes.Bytes) {
+    let fields = std.text.from_utf8_lossy(line).split("\t")
+    let answer = try {
+        match fields[0] {
+            "parse" => answer_parse(fields)?,
+            "iso" => answer_iso(fields)?,
+            "delta" => answer_delta(fields)?,
+            _ => fail BadLine {},
+        }
+    } catch {
+        BadLine { .. } => "bad line",
+        dateutil.Error.NotReadable => "error not-readable",
+        dateutil.Error.ImpossibleDate => "error impossible",
+        dateutil.Error.Overflow => "error overflow",
+    }
+    out.push_str(answer)
+    out.push_byte('\n')
+}
+
+/// Text that is not UTF-8 is not readable, whatever the reader.
+priv fn text_field(field: str) -> str fails { BadLine, dateutil.Error } {
+    let bytes: [u8] = field
+    let raw = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '%' {
+            raw.push_byte(bytes[i])
+            i += 1
+        } else {
+            if i + 2 >= bytes.len() { fail BadLine {} }
+            raw.push_byte(hex_digit(bytes[i + 1])? * 16 + hex_digit(bytes[i + 2])?)
+            i += 3
+        }
+    }
+    raw.to_str() catch {
+        std.Malformed { .. } => fail dateutil.Error.NotReadable,
+    }
+}
+
+priv fn hex_digit(b: u8) -> u8 fails { BadLine } {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    fail BadLine {}
+}
+
+priv fn push_text(mut out: str, text: str) {
+    let digits = "0123456789ABCDEF"
+    let bytes: [u8] = text
+    for b in bytes {
+        if b > ' ' && b < 0x7f && b != '%' && b != '|' {
+            out.push_byte(b & 0x7f)
+        } else {
+            out.push("%")
+            out.push(digits[b / 16..b / 16 + 1])
+            out.push(digits[b % 16..b % 16 + 1])
+        }
+    }
+}
+
+priv fn number(field: str) -> i64 fails { BadLine } {
+    std.num.parse_i64(field) catch {
+        std.Malformed { .. } => fail BadLine {},
+        std.Overflow { .. } => fail BadLine {},
+    }
+}
+
+/// `YYYY-MM-DDThh:mm:ss.ffffff`, always in full.
+priv fn datetime_field(field: str) -> std.time.DateTime fails { BadLine } {
+    if field.len() != 26 { fail BadLine {} }
+    std.time.DateTime {
+        date: std.time.Date {
+            year: number(field[0..4])?.to_i32(),
+            month: std.time.Month(number(field[5..7])?.to_u8()),
+            day: std.time.Day(number(field[8..10])?.to_u8()),
+        },
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(number(field[11..13])?.to_u8()),
+            minute: std.time.Minute(number(field[14..16])?.to_u8()),
+            second: std.time.Second(number(field[17..19])?.to_u8()),
+            nano: std.time.Nano(number(field[20..26])?.to_u32() * 1000),
+        },
+    }
+}
+
+priv fn answer_parse(fields: Vec<str>) -> str fails { BadLine, dateutil.Error } {
+    if fields.len() != 7 { fail BadLine {} }
+    let flags = fields[1]
+    let zones: Vec<dateutil.ZoneOffset> = []
+    for item in fields[4].split(",") {
+        if item.is_empty() { continue }
+        let pair = item.split("=")
+        zones.push(dateutil.ZoneOffset { name: pair[0].clone(), seconds: number(pair[1])?.to_i32() })
+    }
+    let options = dateutil.Options {
+        dayfirst: flags.contains("d"),
+        yearfirst: flags.contains("y"),
+        fuzzy: flags.contains("f"),
+        ignoretz: flags.contains("i"),
+        century_year: .Some(number(fields[3])?.to_i32()),
+        zones: move zones,
+        names: name_fields(fields[5])?,
+    }
+    let default = datetime_field(fields[2])?
+    let text = text_field(fields[6])?
+    if !flags.contains("t") { return show_parsed(dateutil.parse(text, default, options)?) }
+    let (parsed, skipped) = dateutil.parse_with_tokens(text, default, options)?
+    let out = show_parsed(parsed)
+    out.push(" skipped")
+    for piece in skipped {
+        out.push("|")
+        push_text(mut out, piece)
+    }
+    out
+}
+
+/// `m9=TEXT,w0=TEXT`: months from 1, weekdays from 0 for Monday.
+priv fn name_fields(field: str) -> Vec<dateutil.Name> fails { BadLine, dateutil.Error } {
+    let names: Vec<dateutil.Name> = []
+    for item in field.split(",") {
+        if item.is_empty() { continue }
+        let pair = item.split("=")
+        let value = number(pair[0][1..])?
+        names.push(dateutil.Name {
+            text: text_field(pair[1])?,
+            means: if pair[0].starts_with("m") {
+                .Month(std.time.Month(value.to_u8()))
+            } else {
+                .Weekday(WEEKDAYS[value.to_u64()])
+            },
+        })
+    }
+    names
+}
+
+priv const WEEKDAYS: [std.time.Weekday; 7] = [.Mon, .Tue, .Wed, .Thu, .Fri, .Sat, .Sun]
+
+/// `ok 2003-09-25T10:49:41.123456 zone found`.
+priv fn show_parsed(p: dateutil.Parsed) -> str {
+    let out = show_moment(p)
+    out.push(" ")
+    let f = p.found
+    let flags: [(bool, str); 8] = [
+        (f.year, "Y"), (f.month, "M"), (f.day, "D"), (f.weekday, "w"),
+        (f.hour, "h"), (f.minute, "m"), (f.second, "s"), (f.fraction, "f"),
+    ]
+    for flag in flags {
+        if flag.0 { out.push(flag.1) }
+    }
+    out
+}
+
+priv fn push_datetime(mut out: str, dt: std.time.DateTime) {
+    std.time.push_civil(mut out, dt, "%FT%T.")
+    let nano: u32 = dt.time.nano
+    let micro = (nano / 1000 + 1000000).to_u64()
+    let digits = "$micro"
+    out.push(digits[1..])
+}
+
+/// `2003-09-25T10:49:41.123456 zone`.
+priv fn show_moment(p: dateutil.Parsed) -> str {
+    let out = "ok "
+    push_datetime(mut out, p.datetime)
+    push_zone(mut out, p.zone)
+    out
+}
+
+/// `-` without a zone, `-10800=BRST` for an offset, `?EST` for a name alone.
+priv fn push_zone(mut out: str, zone: dateutil.Zone) {
+    match zone {
+        dateutil.Zone.Unstated => out.push(" -"),
+        dateutil.Zone.Offset { seconds, name } => {
+            out.push(" $seconds")
+            if name is .Some(text) {
+                out.push("=")
+                push_text(mut out, text)
+            }
+        }
+        dateutil.Zone.Named(name) => {
+            out.push(" ?")
+            push_text(mut out, name)
+        }
+    }
+}
+
+priv fn answer_iso(fields: Vec<str>) -> str fails { BadLine, dateutil.Error } {
+    if fields.len() != 4 { fail BadLine {} }
+    let text = text_field(fields[3])?
+    match fields[1] {
+        "full" => {
+            if fields[2].is_empty() { return show_moment(dateutil.isoparse(text)?) }
+            let .Some(separator) = dateutil.Separator.check(fields[2].byte(0)) else { fail BadLine {} }
+            show_moment(dateutil.isoparse_with_separator(text, separator)?)
+        }
+        "date" => "ok ${dateutil.parse_isodate(text)?}",
+        "time" => {
+            let (time, zone) = dateutil.parse_isotime(text)?
+            let first = std.time.Date { year: 1, month: std.time.Month(1), day: std.time.Day(1) }
+            let out = "ok "
+            push_datetime(mut out, std.time.DateTime { date: first, time })
+            push_zone(mut out, zone)
+            out
+        }
+        "zone" => {
+            let out = "ok"
+            push_zone(mut out, dateutil.parse_tzstr(text)?)
+            out
+        }
+        _ => fail BadLine {},
+    }
+}
+
+priv fn answer_delta(fields: Vec<str>) -> str fails { BadLine, dateutil.Error } {
+    if fields.len() != 7 { fail BadLine {} }
+    let a = dateutil.relativedelta(parts_field(fields[4])?)?
+    match fields[1] {
+        "add" => show_datetime(dateutil.add(datetime_field(fields[2])?, a)?),
+        "subtract" => show_datetime(dateutil.subtract(datetime_field(fields[2])?, a)?),
+        "difference" => {
+            show_delta(dateutil.difference(datetime_field(fields[2])?, datetime_field(fields[3])?)?)
+        }
+        "make" => show_delta(a),
+        "plus" => show_delta(a.plus(dateutil.relativedelta(parts_field(fields[5])?)?)?),
+        "minus" => show_delta(a.minus(dateutil.relativedelta(parts_field(fields[5])?)?)?),
+        "negated" => show_delta(a.negated()?),
+        "absolute" => show_delta(a.absolute()?),
+        "times" => {
+            let factor = std.num.parse_f64(fields[6]) catch { std.Malformed { .. } => fail BadLine {} }
+            show_delta(a.times(factor)?)
+        }
+        _ => fail BadLine {},
+    }
+}
+
+priv fn show_datetime(dt: std.time.DateTime) -> str {
+    let out = "ok "
+    push_datetime(mut out, dt)
+    out
+}
+
+/// `ok weeks` and then the text of the step, which names all its parts.
+priv fn show_delta(d: dateutil.RelativeDelta) -> str { "ok ${d.weeks()} $d" }
+
+/// `years=1,day=31,weekday=4:-1`: a weekday is its number from Monday and its count.
+priv fn parts_field(field: str) -> dateutil.Parts fails { BadLine } {
+    let p = dateutil.Parts {}
+    for item in field.split(",") {
+        if item.is_empty() { continue }
+        let pair = item.split("=")
+        if pair[0] == "weekday" {
+            let nth = pair[1].split(":")
+            p.weekday = .Some(dateutil.NthWeekday { weekday: WEEKDAYS[number(nth[0])?.to_u64()], n: number(nth[1])? })
+            continue
+        }
+        let n = number(pair[1])?
+        match pair[0] {
+            "years" => p.years = n,
+            "months" => p.months = n,
+            "weeks" => p.weeks = n,
+            "days" => p.days = n,
+            "hours" => p.hours = n,
+            "minutes" => p.minutes = n,
+            "seconds" => p.seconds = n,
+            "microseconds" => p.microseconds = n,
+            "leapdays" => p.leapdays = n,
+            "year" => p.year = .Some(n),
+            "month" => p.month = .Some(n),
+            "day" => p.day = .Some(n),
+            "hour" => p.hour = .Some(n),
+            "minute" => p.minute = .Some(n),
+            "second" => p.second = .Some(n),
+            "microsecond" => p.microsecond = .Some(n),
+            "yearday" => p.yearday = .Some(n),
+            "nlyearday" => p.nlyearday = .Some(n),
+            _ => fail BadLine {},
+        }
+    }
+    p
+}

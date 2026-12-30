@@ -1,0 +1,8 @@
+/// `dateutil`: reads written dates and times, and does calendar arithmetic. A port of the date
+/// reading part of python-dateutil. Pure Blood: no host rights, no FFI, no dependencies.
+Package {
+    name: "dateutil"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

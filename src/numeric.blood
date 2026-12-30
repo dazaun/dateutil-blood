@@ -1,0 +1,172 @@
+/// The rules for a number in `parse`. What it means depends on its length and its neighbours.
+namespace dateutil
+
+/// Reads the number at `at` and answers the position of the last token it used. The first rule that
+/// fits wins; the order is the original's.
+priv fn read_number(tokens: Vec<Token>, at: u64, rules: Rules, mut r: Reading) -> u64 fails { Error } {
+    let form: [u8] = tokens[at].form
+    let number = read_decimal(form)?
+    let next = peek(tokens, at + 1)
+
+    // 19990101T23 or 19990101T2359: the date is complete, so this is the time.
+    if r.date.len == 3 && (form.len() == 2 || form.len() == 4) && r.hour.is_none()
+        && next != ":" && unit_of(next).is_none() {
+        r.hour = .Some(read_int(form[0..2])?)
+        if form.len() == 4 { r.minute = .Some(read_int(form[2..4])?) }
+        return at
+    }
+
+    if form.len() == 6 || (form.len() > 6 && dot_position(form) == 6) {
+        read_six_digits(form, mut r)?
+        return at
+    }
+
+    // YYYYMMDD, YYYYMMDDhhmm or YYYYMMDDhhmmss.
+    if form.len() == 8 || form.len() == 12 || form.len() == 14 {
+        add_written(mut r.date, form[0..4])?
+        add_written(mut r.date, form[4..6])?
+        add_written(mut r.date, form[6..8])?
+        if form.len() > 8 {
+            r.hour = .Some(read_int(form[8..10])?)
+            r.minute = .Some(read_int(form[10..12])?)
+        }
+        if form.len() > 12 { r.second = .Some(read_int(form[12..14])?) }
+        return at
+    }
+
+    // 12h, 12 h, or 04 in 12h04.
+    if find_unit(tokens, at) is .Some(label) {
+        if label.unit is .Some(unit) { set_by_unit(form, number, unit, mut r)? }
+        return std.num.max(at, label.at)
+    }
+
+    if next == ":" && at + 2 < tokens.len() { return read_clock(tokens, at, number, mut r)? }
+
+    if next == "-" || next == "/" || next == "." {
+        return read_separated_date(tokens, at, rules.names, mut r)?
+    }
+
+    if at + 1 >= tokens.len() || is_filler(next) {
+        if half_day_of(peek(tokens, at + 2)) is .Some(half) {
+            r.hour = .Some(on_24_hour_clock(number.whole, half)) // 12 am
+            return at + 2
+        }
+        add_decimal(mut r.date, number)?
+        return at + 1
+    }
+
+    if half_day_of(next) is .Some(half) && number.whole < 24 {
+        r.hour = .Some(on_24_hour_clock(number.whole, half)) // 12am
+        return at + 1
+    }
+
+    if could_be_day(r.date, number)? {
+        add_decimal(mut r.date, number)?
+    } else if !rules.fuzzy {
+        fail Error.NotReadable
+    }
+    at
+}
+
+/// YYMMDD when no date was read yet, else hhmmss or hhmmss.ffffff.
+priv fn read_six_digits(form: [u8], mut r: Reading) fails { Error } {
+    if r.date.len == 0 && dot_position(form) == form.len() {
+        add_written(mut r.date, form[0..2])?
+        add_written(mut r.date, form[2..4])?
+        add_written(mut r.date, form[4..6])?
+        return
+    }
+    r.hour = .Some(read_int(form[0..2])?)
+    r.minute = .Some(read_int(form[2..4])?)
+    set_seconds(form[4..], mut r)?
+}
+
+priv fn set_seconds(form: [u8], mut r: Reading) fails { Error } {
+    let (second, microsecond) = read_seconds(form)?
+    r.second = .Some(second)
+    r.microsecond = .Some(microsecond)
+}
+
+/// Minutes with a fraction, as in `10:36.5`. Without one the seconds are unset, not zero.
+priv fn set_minutes(n: Decimal, mut r: Reading) fails { Error } {
+    if !n.can_split { fail Error.NotReadable }
+    r.minute = .Some(n.whole)
+    r.second = if n.has_fraction { .Some(n.sixtieths) } else { .None }
+}
+
+/// The unit word that belongs to a number. `unit` is `.None` for a number after seconds.
+@derive(Copy)
+priv struct UnitLabel {
+    at: u64
+    unit: Option<Unit>
+}
+
+/// Looks for the unit after the number first, then before it.
+priv fn find_unit(tokens: Vec<Token>, at: u64) -> Option<UnitLabel> {
+    let next = peek(tokens, at + 1)
+    if unit_of(next) is .Some(unit) { return .Some(UnitLabel { at: at + 1, unit: .Some(unit) }) }
+    if next == " " && unit_of(peek(tokens, at + 2)) is .Some(unit) {
+        return .Some(UnitLabel { at: at + 2, unit: .Some(unit) })
+    }
+    if at >= 1 && unit_of(tokens[at - 1].form) is .Some(before) {
+        return .Some(UnitLabel { at: at - 1, unit: unit_below(before) })
+    }
+    // Only the last number may be a space away: "10 h 36".
+    if at >= 2 && at + 1 == tokens.len() && tokens[at - 1].form == " " {
+        if unit_of(tokens[at - 2].form) is .Some(before) {
+            return .Some(UnitLabel { at: at - 2, unit: unit_below(before) })
+        }
+    }
+    .None
+}
+
+/// A number after `h` counts minutes, and one after `m` seconds.
+priv fn unit_below(unit: Unit) -> Option<Unit> {
+    match unit {
+        Unit.Hour => .Some(.Minute),
+        Unit.Minute => .Some(.Second),
+        Unit.Second => .None,
+    }
+}
+
+priv fn set_by_unit(form: [u8], n: Decimal, unit: Unit, mut r: Reading) fails { Error } {
+    match unit {
+        Unit.Hour => {
+            if !n.can_split { fail Error.NotReadable }
+            r.hour = .Some(n.whole)
+            if n.has_fraction { r.minute = .Some(n.sixtieths) }
+        }
+        Unit.Minute => set_minutes(n, mut r)?,
+        Unit.Second => set_seconds(form, mut r)?,
+    }
+}
+
+/// hh:mm, hh:mm:ss or hh:mm:ss.ffffff.
+priv fn read_clock(tokens: Vec<Token>, at: u64, hour: Decimal, mut r: Reading) -> u64 fails { Error } {
+    r.hour = .Some(hour.whole)
+    set_minutes(read_decimal(tokens[at + 2].form)?, mut r)?
+    if peek(tokens, at + 3) != ":" || at + 4 >= tokens.len() { return at + 2 }
+    set_seconds(tokens[at + 4].form, mut r)?
+    at + 4
+}
+
+/// Two or three parts with the same separator: 01-01, 01-Jan, 01-01-99, 01-Jan-99.
+priv fn read_separated_date(
+    tokens: Vec<Token>, at: u64, names: Vec<Name>, mut r: Reading,
+) -> u64 fails { Error } {
+    let separator = tokens[at + 1].form
+    add_written(mut r.date, tokens[at].form)?
+    if at + 2 >= tokens.len() || is_filler(tokens[at + 2].form) { return at + 1 }
+    add_number_or_month(tokens[at + 2], names, mut r)?
+    if peek(tokens, at + 3) != separator { return at + 2 }
+    add_number_or_month(token_at(tokens, at + 4)?, names, mut r)?
+    at + 4
+}
+
+priv fn add_number_or_month(token: Token, names: Vec<Name>, mut r: Reading) fails { Error } {
+    if month_of(token, names) is .Some(month) {
+        add_month(mut r.date, month)?
+    } else {
+        add_written(mut r.date, token.form)?
+    }
+}

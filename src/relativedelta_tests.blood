@@ -1,0 +1,168 @@
+/// `relativedelta`: the cases of the original's test_relativedelta.py in groups, limits, and properties.
+namespace dateutil
+
+/// 17 September 2003, 20:54:47.282310, a Wednesday.
+priv const NOW: std.time.DateTime = std.time.DateTime {
+    date: std.time.Date { year: 2003, month: 9, day: 17 },
+    time: std.time.TimeOfDay { hour: 20, minute: 54, second: 47, nano: 282310000 },
+}
+
+priv fn at(text: str) -> std.time.DateTime fails { Error } { isoparse(text)?.datetime }
+
+priv fn moved(text: str, parts: Parts) -> str fails { Error } { "${add(at(text)?, relativedelta(parts)?)?}" }
+
+priv fn moved_back(text: str, parts: Parts) -> str fails { Error } { "${subtract(at(text)?, relativedelta(parts)?)?}" }
+
+priv fn from_to(earlier: str, later: str) -> str fails { Error } { "${difference(at(later)?, at(earlier)?)?}" }
+
+test "months keep the day or take the last one" {
+    let cases: [(str, i64, str); 14] = [
+        ("2003-01-27", 1, "2003-02-27"), ("2003-01-31", 1, "2003-02-28"), ("2003-01-31", 2, "2003-03-31"),
+        ("2021-02-27", 1, "2021-03-27"), ("2021-04-30", 1, "2021-05-30"), ("2021-05-31", 1, "2021-06-30"),
+        ("2003-12-01", 13, "2005-01-01"), ("2003-01-01", -2, "2002-11-01"), ("2021-03-31", -1, "2021-02-28"),
+        ("2021-05-31", -1, "2021-04-30"), ("2000-02-29", 12, "2001-02-28"), ("1999-02-28", 12, "2000-02-28"),
+        ("2001-03-01", -12, "2000-03-01"), ("2003-09-17", 11, "2004-08-17"),
+    ]
+    for case in cases {
+        assert moved(case.0, Parts { months: case.1 })? == "${case.2}T00:00:00"
+        assert moved_back(case.0, Parts { months: 0 - case.1 })? == "${case.2}T00:00:00"
+    }
+}
+
+test "plural parts move and singular parts replace" {
+    assert "${add(NOW, relativedelta(months: 1, weeks: 1)?)?}" == "2003-10-24T20:54:47.28231"
+    assert moved("2003-09-17", Parts { months: 1, weeks: 1, hour: .Some(10) })? == "2003-10-24T10:00:00"
+    // The day is set first, then the hours lead to the 2nd, and that is a Monday already.
+    let first_monday = Parts { hours: 25, day: .Some(1), weekday: .Some(NthWeekday { weekday: .Mon }) }
+    assert moved("2018-04-09T13:37", first_monday)? == "2018-04-02T14:37:00"
+    assert moved("2000-01-01", Parts { days: 1, microseconds: -1 })? == "2000-01-01T23:59:59.999999"
+}
+
+priv fn nth(weekday: std.time.Weekday, n: i64) -> Parts { Parts { weekday: .Some(NthWeekday { weekday, n }) } }
+
+test "weekdays count from the day itself" {
+    assert moved("2003-09-17", nth(.Fri, 1))? == "2003-09-19T00:00:00"
+    assert moved("2003-09-17", nth(.Wed, 1))? == "2003-09-17T00:00:00"
+    assert moved("2003-09-17", nth(.Wed, 0))? == "2003-09-17T00:00:00"
+    assert moved("2003-09-17", nth(.Wed, 2))? == "2003-09-24T00:00:00"
+    assert moved("2003-09-17", nth(.Wed, -1))? == "2003-09-17T00:00:00"
+    assert moved("2003-09-17", nth(.Thu, -2))? == "2003-09-04T00:00:00"
+    assert moved("2003-09-17", Parts { day: .Some(31), ..nth(.Fri, -1) })? == "2003-09-26T00:00:00"
+    // The Monday of the 15th ISO week.
+    assert moved("2003-01-01", Parts { day: .Some(4), weeks: 14, ..nth(.Mon, -1) })? == "2003-04-07T00:00:00"
+}
+
+test "the last day of a month" {
+    assert moved("2021-02-01", Parts { day: .Some(31) })? == "2021-02-28T00:00:00"
+    assert moved("2020-02-01", Parts { day: .Some(31) })? == "2020-02-29T00:00:00"
+}
+
+test "days of the year" {
+    assert moved("2003-01-01", Parts { yearday: .Some(260) })? == "2003-09-17T00:00:00"
+    assert moved("2000-01-01", Parts { yearday: .Some(260) })? == "2000-09-16T00:00:00"
+    assert moved("2010-01-01", Parts { yearday: .Some(15) })? == "2010-01-15T00:00:00"
+    assert moved("2000-01-01", Parts { nlyearday: .Some(260) })? == "2000-09-17T00:00:00"
+    assert moved("2000-01-01", Parts { yearday: .Some(366) })? == "2000-12-31T00:00:00"
+    assert (try relativedelta(yearday: .Some(367))) is .Err(.ImpossibleDate)
+}
+
+test "the difference in calendar units" {
+    let cases: [(str, str, str); 8] = [
+        ("2003-03-01", "2003-01-31T23:59:59", "months=-1, seconds=-1"),
+        ("2003-01-31T23:59:59", "2003-03-01", "months=+1, seconds=+1"),
+        ("2012-03-01", "2012-01-31T23:59:59", "months=-1, seconds=-1"),
+        ("2003-09-17", "2003-10-24T10:00", "months=+1, days=+7, hours=+10"),
+        ("2001-01-01", "2003-09-17T20:54:47.282310", "years=+2, months=+8, days=+16, hours=+20, minutes=+54, seconds=+47, microseconds=+282310"),
+        ("1978-04-05T12:00", "2003-09-17", "years=+25, months=+5, days=+11, hours=+12"),
+        ("2003-09-17", "2003-09-17", ""),
+        // A negative rest has whole seconds down and microseconds up.
+        ("2003-09-17T00:00:01.500000", "2003-09-17", "seconds=-2, microseconds=+500000"),
+    ]
+    for case in cases { assert from_to(case.0, case.1)? == "relativedelta(${case.2})" }
+}
+
+test "steps have one normal form" {
+    assert relativedelta(months: 273)? == relativedelta(years: 22, months: 9)?
+    assert relativedelta(weeks: 1, hours: -25)? == relativedelta(days: 6, hours: -1)?
+    assert relativedelta(weeks: 8, days: 6)?.weeks() == 8 && relativedelta(days: -8)?.weeks() == -1
+    let once = relativedelta(weekday: .Some(NthWeekday { weekday: .Mon, n: 0 }))?
+    assert once == relativedelta(weekday: .Some(NthWeekday { weekday: .Mon }))?
+    assert once != relativedelta(weekday: .Some(NthWeekday { weekday: .Mon, n: 2 }))?
+}
+
+test "steps add and subtract" {
+    let ten = relativedelta(days: 10)?
+    let mixed = relativedelta(years: 1, months: 2, days: 3, hours: 4, minutes: 5, microseconds: 6)?
+    assert ten.plus(mixed)? == relativedelta(years: 1, months: 2, days: 13, hours: 4, minutes: 5, microseconds: 6)?
+    assert ten.minus(mixed)? == relativedelta(years: -1, months: -2, days: 7, hours: -4, minutes: -5, microseconds: -6)?
+    let first = relativedelta(day: .Some(1), leapdays: 1)?
+    let second = relativedelta(day: .Some(2), hour: .Some(0))?
+    assert "${first.plus(second)?}" == "relativedelta(leapdays=+1, day=2, hour=0)"
+    assert "${first.minus(second)?}" == "relativedelta(leapdays=+1, day=1, hour=0)"
+}
+
+test "steps turn, lose their sign and multiply" {
+    let back = relativedelta(years: -1, months: -5, days: -2, hours: -3, seconds: -2, microseconds: -12)?
+    let there = relativedelta(years: 1, months: 5, days: 2, hours: 3, seconds: 2, microseconds: 12)?
+    assert back.absolute()? == there && there.absolute()? == there && back.negated()? == there
+    assert relativedelta(days: 1)?.times(28.0)? == relativedelta(days: 28)?
+    assert relativedelta(days: 28)?.times(1.0 / 28.0)? == relativedelta(days: 1)?
+    assert relativedelta(days: -3)?.times(0.5)? == relativedelta(days: -1)?
+}
+
+test "a step is shown as the original writes it" {
+    assert "${relativedelta(years: 1, months: -1, days: 15)?}" == "relativedelta(years=+1, months=-1, days=+15)"
+    assert "${relativedelta(months: 14, seconds: -25)?}" == "relativedelta(years=+1, months=+2, seconds=-25)"
+    let third_sunday = Option.Some(NthWeekday { weekday: .Sun, n: 3 })
+    assert "${relativedelta(month: .Some(3), hour: .Some(3), weekday: third_sunday)?}"
+        == "relativedelta(month=3, weekday=SU(+3), hour=3)"
+}
+
+test "steps out of the calendar fail" {
+    assert (try moved("9999-12-31", Parts { days: 1 })) is .Err(.Overflow)
+    assert (try moved("0001-01-01", Parts { microseconds: -1 })) is .Err(.Overflow)
+    assert (try moved("9999-12-31", Parts { years: 1 })) is .Err(.ImpossibleDate)
+    assert (try moved("2003-01-01", Parts { years: 9999999999 })) is .Err(.Overflow)
+    assert (try moved("2003-01-01", Parts { month: .Some(13) })) is .Err(.ImpossibleDate)
+    assert (try moved("2003-01-01", Parts { hour: .Some(24) })) is .Err(.ImpossibleDate)
+}
+
+test "numbers at the ends of i64 do no harm" {
+    let low = std.i64.MIN
+    let high = std.i64.MAX
+    assert (try relativedelta(weeks: high)) is .Err(.Overflow)
+    assert (try relativedelta(days: high, hours: 24)) is .Err(.Overflow)
+    let years = relativedelta(years: low)?
+    assert (try years.negated()) is .Err(.Overflow) && (try years.absolute()) is .Err(.Overflow)
+    assert (try years.plus(years)) is .Err(.Overflow) && years.minus(years)? == relativedelta()?
+    assert (try add(NOW, years)) is .Err(.Overflow) && (try subtract(NOW, years)) is .Err(.Overflow)
+    assert (try relativedelta(days: 1)?.times(1.0e300)) is .Err(.Overflow)
+    assert (try relativedelta(days: 1)?.times(0.0 / 0.0)) is .Err(.Overflow)
+    for n in [low, high] {
+        let far = relativedelta(weekday: .Some(NthWeekday { weekday: .Mon, n }))?
+        assert (try add(NOW, far)) is .Err(.Overflow)
+        assert (try moved("2003-01-01", Parts { year: .Some(n), month: .Some(n), months: 1 })).is_err()
+        assert (try moved("2003-03-01", Parts { day: .Some(n), leapdays: n, years: 1 })).is_err()
+    }
+}
+
+test "dates outside the years 1 to 9999 are refused" {
+    let far = day(std.i32.MAX, 12, 31)
+    assert (try add(far, relativedelta(days: 1)?)) is .Err(.ImpossibleDate)
+    assert (try difference(far, NOW)) is .Err(.Overflow) && (try difference(NOW, far)) is .Err(.Overflow)
+}
+
+test "nanoseconds below a microsecond stay" {
+    let fine = std.time.DateTime { date: NOW.date, time: std.time.TimeOfDay { nano: 282310123, ..NOW.time } }
+    assert "${add(fine, relativedelta(microseconds: 1)?)?}" == "2003-09-17T20:54:47.282311123"
+}
+
+test "adding a difference leads from one date to the other" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..25u64 {
+        let a = draw_datetime(mut t)
+        let b = draw_datetime(mut t)
+        assert add(a, difference(b, a)?)? == b
+        assert add(b, difference(a, b)?)? == a
+    }
+}

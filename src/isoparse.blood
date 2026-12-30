@@ -1,0 +1,242 @@
+/// `isoparse`: the strict reader for ISO 8601.
+///
+/// Dates: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYYMMDD`, weeks as `YYYY-Www[-D]` or `YYYYWww[D]`, and days
+/// of the year as `YYYY-DDD` or `YYYYDDD`. Times: `hh`, `hh:mm`, `hhmm`, `hh:mm:ss`, `hhmmss`, seconds
+/// with a fraction after a dot or comma, and 24:00 for midnight. Zones: `Z`, `±hh`, `±hhmm`, `±hh:mm`.
+namespace dateutil
+
+/// A character that may stand between date and time: ASCII and no digit.
+pub type Separator = u8 where self < 128 && (self < 48 || self > 57)
+
+/// Reads a date, or a date and a time with any one character between them. Parts that are not
+/// written are the lowest: `2014` is 1 January 2014, 00:00.
+pub fn isoparse(text: str) -> Parsed fails { Error } { read_iso(text, .None)? }
+
+/// Like `isoparse`, but only `separator` may stand between date and time. ISO 8601 itself has `T`.
+pub fn isoparse_with_separator(text: str, separator: Separator) -> Parsed fails { Error } {
+    let byte: u8 = separator
+    read_iso(text, .Some(byte))?
+}
+
+/// Reads the date part alone.
+pub fn parse_isodate(text: str) -> std.time.Date fails { Error } {
+    let bytes = ascii_bytes(text)?
+    let date = read_iso_date(bytes)?
+    if date.end != bytes.len() { fail Error.NotReadable }
+    build_datetime(date.fields)?.date
+}
+
+/// Reads the time part alone, with its zone if it has one. 24:00 is 00:00.
+pub fn parse_isotime(text: str) -> (std.time.TimeOfDay, Zone) fails { Error } {
+    let time = read_iso_time(ascii_bytes(text)?)?
+    // The day does not matter, but building one checks the time.
+    let fields = with_time(Fields { year: 1, month: 1, day: 1, hour: 0, minute: 0, second: 0, microsecond: 0 }, time)
+    (build_datetime(fields)?.time, time.zone.clone())
+}
+
+/// Reads a zone alone: `Z`, `+hh`, `+hhmm` or `+hh:mm`. All forms of a zero offset are UTC.
+pub fn parse_tzstr(text: str) -> Zone fails { Error } { read_iso_zone(ascii_bytes(text)?)? }
+
+priv fn read_iso(text: str, separator: Option<u8>) -> Parsed fails { Error } {
+    let bytes = ascii_bytes(text)?
+    let date = read_iso_date(bytes)?
+    if date.end == bytes.len() {
+        return Parsed { datetime: build_datetime(date.fields)?, zone: .Unstated, found: date.found }
+    }
+    if separator is .Some(wanted) && bytes[date.end] != wanted { fail Error.NotReadable }
+    let time = read_iso_time(bytes[date.end + 1..])?
+    let datetime = build_datetime(with_time(date.fields, time))?
+    // 24:00 is the first moment of the next day.
+    if time.hour == 24 { datetime = move_days(datetime, 1)? }
+    let found = Found {
+        hour: time.parts >= 1,
+        minute: time.parts >= 2,
+        second: time.parts >= 3,
+        fraction: time.parts >= 3,
+        ..date.found
+    }
+    Parsed { datetime, zone: time.zone.clone(), found }
+}
+
+/// ISO 8601 has only ASCII. Checking it first lets the rest work on bytes.
+priv fn ascii_bytes(text: str) -> [u8] from { text } fails { Error } {
+    let bytes: [u8] = text
+    for b in bytes {
+        if b >= 0x80 { fail Error.NotReadable }
+    }
+    bytes
+}
+
+/// Exactly `count` digits from `at`.
+priv fn iso_digits(bytes: [u8], at: u64, count: u64) -> i64 fails { Error } {
+    if at + count > bytes.len() { fail Error.NotReadable }
+    read_int(bytes[at..at + count])?
+}
+
+/// The byte at `at`, or 0 after the end. A 0 in the text matches no rule either.
+priv fn byte_or_zero(bytes: [u8], at: u64) -> u8 { if at < bytes.len() { bytes[at] } else { 0 } }
+
+priv struct IsoDate {
+    fields: Fields
+    found: Found
+    /// Where the date ends in the text.
+    end: u64
+}
+
+/// The common forms win: `2014-123` is not a month with a rest, but `2014-12` is a month.
+priv fn read_iso_date(bytes: [u8]) -> IsoDate fails { Error } {
+    if read_month_date(bytes) is .Some(date) { return date }
+    let year = iso_digits(bytes, 0, 4)?
+    let has_dash = byte_or_zero(bytes, 4) == '-'
+    let at: u64 = if has_dash { 5 } else { 4 }
+    if byte_or_zero(bytes, at) == 'W' { return read_week_date(bytes, year, at + 1, has_dash)? }
+
+    let day_of_year = iso_digits(bytes, at, 3)?
+    if !within(day_of_year, 1, 337 + days_in_month(year, 2)?) { fail Error.ImpossibleDate }
+    iso_day(year, 1, 1, day_of_year - 1, at + 3)?
+}
+
+/// `YYYY`, `YYYY-MM`, `YYYY-MM-DD` or `YYYYMMDD`. `YYYYMM` is no such form: it looks like `YYMMDD`.
+priv fn read_month_date(bytes: [u8]) -> Option<IsoDate> {
+    try {
+        let fields = Fields {
+            year: iso_digits(bytes, 0, 4)?, month: 1, day: 1, hour: 0, minute: 0, second: 0, microsecond: 0,
+        }
+        if bytes.len() == 4 { return .Some(IsoDate { fields, found: Found { year: true }, end: 4 }) }
+        let has_dash = bytes[4] == '-'
+        let at: u64 = if has_dash { 5 } else { 4 }
+        fields.month = iso_digits(bytes, at, 2)?
+        at += 2
+        if at == bytes.len() {
+            if !has_dash { return .None }
+            return .Some(IsoDate { fields, found: Found { year: true, month: true }, end: at })
+        }
+        if has_dash {
+            if bytes[at] != '-' { return .None }
+            at += 1
+        }
+        fields.day = iso_digits(bytes, at, 2)?
+        .Some(IsoDate { fields, found: WHOLE_DATE, end: at + 2 })
+    } catch {
+        // Not a failure yet: the text may be a week or a day of the year.
+        Error.NotReadable | Error.ImpossibleDate | Error.Overflow => .None,
+    }
+}
+
+priv const WHOLE_DATE: Found = Found { year: true, month: true, day: true }
+
+/// The rest of `YYYY-Www[-D]` or `YYYYWww[D]` after the `W`. Dashes are used everywhere or nowhere.
+priv fn read_week_date(bytes: [u8], year: i64, start: u64, has_dash: bool) -> IsoDate fails { Error } {
+    let week = iso_digits(bytes, start, 2)?
+    let at = start + 2
+    let day: i64 = 1
+    if at < bytes.len() {
+        if (bytes[at] == '-') != has_dash { fail Error.NotReadable }
+        if has_dash { at += 1 }
+        day = iso_digits(bytes, at, 1)?
+        at += 1
+    }
+    if !within(week, 1, 53) || !within(day, 1, 7) { fail Error.ImpossibleDate }
+    // Week 1 is the week with 4 January in it.
+    let january_4 = build_datetime(Fields {
+        year, month: 1, day: 4, hour: 0, minute: 0, second: 0, microsecond: 0,
+    })?
+    let to_monday = weekday_number(std.time.weekday(january_4.date))
+    iso_day(year, 1, 4, (week - 1) * 7 + (day - 1) - to_monday, at)?
+}
+
+/// The day `offset` days after a date.
+priv fn iso_day(year: i64, month: i64, day: i64, offset: i64, end: u64) -> IsoDate fails { Error } {
+    let first = build_datetime(Fields { year, month, day, hour: 0, minute: 0, second: 0, microsecond: 0 })?
+    IsoDate { fields: fields_of(move_days(first, offset)?), found: WHOLE_DATE, end }
+}
+
+priv struct IsoTime {
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    microsecond: i64 = 0
+    /// How many of hour, minute and second are written.
+    parts: u64 = 0
+    zone: Zone = Zone.Unstated
+}
+
+priv fn with_time(date: Fields, time: IsoTime) -> Fields {
+    Fields {
+        hour: if time.hour == 24 { 0 } else { time.hour },
+        minute: time.minute,
+        second: time.second,
+        microsecond: time.microsecond,
+        ..date
+    }
+}
+
+/// The original also takes a zone right at the start, as in `T+01:00`, for midnight there.
+priv fn read_iso_time(bytes: [u8]) -> IsoTime fails { Error } {
+    if bytes.len() < 2 { fail Error.NotReadable }
+    let time = IsoTime {}
+    let at: u64 = 0
+    let has_colon = false
+    let has_fraction = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '+' || b == '-' || b == 'Z' || b == 'z' {
+            time.zone = read_iso_zone(bytes[at..])?
+            break
+        }
+        if time.parts < 3 {
+            // Colons are used everywhere or nowhere.
+            if time.parts == 1 { has_colon = b == ':' }
+            if time.parts >= 1 && has_colon {
+                if b != ':' { fail Error.NotReadable }
+                at += 1
+            }
+            let value = iso_digits(bytes, at, 2)?
+            match time.parts {
+                0 => time.hour = value,
+                1 => time.minute = value,
+                _ => time.second = value,
+            }
+            time.parts += 1
+            at += 2
+        } else {
+            if has_fraction || (b != '.' && b != ',') { fail Error.NotReadable }
+            has_fraction = true
+            let end = at + 1
+            while end < bytes.len() && is_ascii_digit(bytes[end]) { end += 1 }
+            if end == at + 1 { fail Error.NotReadable }
+            time.microsecond = first_six_digits(bytes[at + 1..end])
+            at = end
+        }
+    }
+    if time.hour == 24 && (time.minute != 0 || time.second != 0 || time.microsecond != 0) {
+        fail Error.ImpossibleDate
+    }
+    time
+}
+
+/// A fraction in microseconds. More digits are cut off, not rounded.
+priv fn first_six_digits(digits: [u8]) -> i64 {
+    let value: i64 = 0
+    for i in 0u64..6u64 {
+        value = value * 10 + (if i < digits.len() { (digits[i] - '0').to_i64() } else { 0 })
+    }
+    value
+}
+
+priv fn read_iso_zone(bytes: [u8]) -> Zone fails { Error } {
+    if bytes.len() == 1 && (bytes[0] == 'Z' || bytes[0] == 'z') { return Zone.utc() }
+    let sign = byte_or_zero(bytes, 0)
+    if sign != '+' && sign != '-' { fail Error.NotReadable }
+    let hours = iso_digits(bytes, 1, 2)?
+    let minutes: i64 = 0
+    if bytes.len() > 3 {
+        let at: u64 = if bytes[3] == ':' { 4 } else { 3 }
+        if bytes.len() != at + 2 { fail Error.NotReadable }
+        minutes = iso_digits(bytes, at, 2)?
+    }
+    if hours > 23 || minutes > 59 { fail Error.ImpossibleDate }
+    if hours == 0 && minutes == 0 { return Zone.utc() }
+    let size = (hours * 60 + minutes) * 60
+    Zone.Offset { seconds: if sign == '-' { 0 - size } else { size }, name: .None }
+}

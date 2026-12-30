@@ -1,0 +1,5 @@
+/// The library at the root, and the program that `compare.py` drives.
+Workspace {
+    members: [".", "compare"]
+    toolchain: "0.0.28"
+}
