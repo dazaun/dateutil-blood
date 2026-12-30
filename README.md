@@ -171,7 +171,8 @@ To run it with a checkout of python-dateutil (the numbers above are for version 
 python3 compare.py --original path/to/dateutil
 ```
 
-A second, separate program with its own inputs compared another 1.6 million cases, also without an unexplained difference.
+A second, separate program with its own inputs compared 1.6 million cases during the work, 400,000 of them on the
+final code, also without an unexplained difference.
 
 The tests in Blood hold the cases of the original's tests in groups, the errors, extreme inputs, and
 properties such as "a result written as ISO reads the same again". Run them with `blood test`.
